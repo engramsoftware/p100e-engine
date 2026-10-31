@@ -54,7 +54,10 @@ struct ServerEngine final : Glimmer {
                 tmp.data.resize(2ull*sizeof(KV)*(13*boundary + 39*min(boundary,2048+B)));
                 tmp.transfer(m,true);
                 tmp.age=++clock;
-                auto victim=min_element(begin(slots),end(slots),
+                // Keep two long one-token warmups independent of ordinary chats.
+                // Otherwise a few short prompts can evict both system prefixes.
+                auto first = begin(slots) + ((limit == 1 && n >= 4096) ? 0 : 2);
+                auto victim=min_element(first,first+2,
                     [](const Snapshot&a,const Snapshot&b){return a.age<b.age;});
                 *victim=move(tmp);
             }

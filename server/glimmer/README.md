@@ -40,7 +40,7 @@ GLIMMER_PUSH=1 "$SERVER" -m "$MODEL" --port 8080 --alias glimmer-q8 --api-key-fi
 Use an OpenAI-compatible client with base URL `http://127.0.0.1:8080/v1` and the same key. The server implements models and chat completions, including streaming, separate reasoning, tool calls, tool results and message history. It provides /health, /props, /apply-template and /tokenize for local clients. Tool execution belongs to the client.
 
 - Greedy generation only. Sampling controls do not change token selection. No vision, multi-slot batching, speculative decoding or constrained grammar enforcement in this server build.
-- One active generation at a time. The client should send the full chat history. Four host-memory snapshots keep exact prompt prefixes at complete 256-token batch boundaries up to 65536 tokens each. They expire on eviction or process exit. Set `cache_prompt` to false to bypass lookup and storage.
+- One active generation at a time. The client should send the full chat history. Four host-memory snapshots keep exact prompt prefixes at complete 256-token batch boundaries up to 65536 tokens each. Two slots are reserved for warmups with at least 4096 prompt tokens and a one-token limit. Ordinary requests can reuse those prefixes but write only to the other two slots. Snapshots expire on eviction or process exit. Set `cache_prompt` to false to bypass lookup and storage.
 - `GLIMMER_PUSH=1` enables alternating peer buffers for single-token decode. Unset it for direct peer reads. `GLIMMER_GU=0` restores separate gate, up and SiLU launches. Restart the server between comparisons.
 - The template omits automatic date injection for reproducible prompts. Supply the date in your system message if needed.
 
