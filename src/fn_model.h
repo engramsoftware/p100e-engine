@@ -39,6 +39,7 @@
 namespace p100e {
 
 class net_transport;   // src/pdl/pdl_link.h
+class fn_dflash2;      // src/fn_dflash2.h (clean-room DFlash2 parallel block-diffusion drafter)
 
 constexpr int FN_MAX_T = 64;        // default rows per forward (prefill chunk); opts::max_t raises it
 constexpr int FN_MAX_LOGITS = 16;   // logits rows per forward (n_logits is clamped to this)
@@ -177,6 +178,11 @@ public:
     float last_draft_p() const { return seq().draft_p; }   // the last mtp_run's top-1 probability (computed when tau > 0)
     struct mtp_stats { int steps = 0, drafted = 0, accepted = 0, n_draft = 0, n_dropped = 0; double t_prompt = 0, t_catchup = 0, t_draft = 0, t_verify = 0; };
     bool has_mtp() const { return mtp_il_ >= 0; }
+    bool has_dflash2() const { return df2_enabled_; }
+    void df2_reset();
+    void df2_commit(int pos0, int n);
+    void df2_draft(int32_t anchor_tok, int pos0, int32_t out_tok[7], float out_prob[7]);
+    float df2_conf() const { return df2_conf_; }
     // greedy generation with MTP drafts (k drafts per step, 1..MTP_ROWS-1): the prompt in `chunk`-row forwards, then
     // n_gen tokens; bit-equal to plain greedy decoding by construction (the trunk verifies every emitted token)
     std::vector<int32_t> generate_mtp(const std::vector<int32_t> & prompt, int n_gen, int chunk, int k, mtp_stats & st);
@@ -749,6 +755,22 @@ private:
                             // f16); the gathered attention reads it directly, the dense paths read an f32 copy of the window
     int mtp_il_ = -1;       // the draft block's layer index (L_) when loaded, else -1
     int NL_ = 0;            // layers with per-layer state: L_ (+ 1 with the draft block)
+    // ---- clean-room DFlash2 parallel block-diffusion drafter (P100E_FN_DFLASH2=<dir>) ----
+    bool df2_enabled_ = false;
+    bool df2_q4_ = false;
+    float df2_conf_ = 0.0f;
+    std::string df2_dir_;
+    std::unique_ptr<fn_dflash2> df2_;
+    float * df2_taps_[8] = {};
+    int df2_tap_slot_[64] = {};
+    float * df2_emb_d_ = nullptr;
+    bool df2_lm_cap_ = false;
+    int df2_lm_row0_ = 0, df2_lm_win0_ = 0;
+    std::vector<float> df2_lm_taps_[8];
+    bool has_spec_rollback() const { return mtp_il_ >= 0 || df2_enabled_; }
+    void df2_init();
+    void df2_tap_capture(rank_state & S, int il, int T);
+    void df2_lm_push(int p_base, int N);
     std::string profile_path_;   // P100E_FN_PROFILE
     // multimodal state: the staged chunk's rows (forward_mm), per-cell rotary positions, the rotary delta of the text
     // after the images fed so far (cell - rope_delta_), rope sections (pairs) and the PLE image token

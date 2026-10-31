@@ -3,6 +3,7 @@
 #include <array>
 #include <functional>
 #include "fn_model.h"
+#include "fn_dflash2.h"
 #include "fn_cpu_pool.h"
 #include "ram_guard.h"
 #include "vram_guard.h"
@@ -419,6 +420,7 @@ struct fn_model::cpu_moe {
     struct rank {
         std::vector<char> pf_skip[2];      // [NEXP] host experts left out of arena k's copy (prompt share)
         int pf_nskip[2] = {0, 0};
+        double bp = 0.0; int64_t bp_n = 0;   // per-rank pinned upload bytes / s (heterogeneous PCIe, e.g. P100 x4 + 3070 x16)
         cudaEvent_t pt0[2] = {}, pt1[2] = {}; bool pt_rec[2] = {}; double pt_bytes[2] = {};   // timed arena copies (PCIe speed)
         cudaEvent_t pn[2] = {}; bool pn_rec[2] = {};   // the compute stream first needs arena k (ffn_grouped): PCIe stall = pt1 - pn
         cudaEvent_t fe = nullptr;                      // the GPU part of a prompt-share FFN is done (cpu_finish: did the GPU go idle?)
@@ -538,13 +540,22 @@ fn_model::fn_model(const std::string & path, const std::vector<int> & devices, c
     if (const char * e = getenv("P100E_FN_PREFETCH_T")) o_.prefetch_min_t = atoi(e);
     if (const char * e = getenv("P100E_FN_TP")) o_.tp = atoi(e) != 0;
     if (const char * e = getenv("P100E_FN_ADAPT")) o_.adapt = atoi(e) != 0;
+    if (const char * e = getenv("P100E_FN_DFLASH2"); e && *e) {
+        df2_enabled_ = true;
+        df2_dir_ = e;
+        df2_q4_ = getenv("P100E_FN_DFLASH2_Q4") && atoi(getenv("P100E_FN_DFLASH2_Q4")) != 0;
+        if (const char * ce = getenv("P100E_FN_DF2_CONF")) df2_conf_ = std::max(0.0f, std::min(1.0f, (float) atof(ce)));
+        // Skip loading the MTP block when DFlash2 is active unless P100E_FN_MTP=1 is explicitly requested
+        if (!(getenv("P100E_FN_MTP") && atoi(getenv("P100E_FN_MTP")) == 1)) o_.mtp = false;
+    }
     if (const char * e = getenv("P100E_FN_VERIFY_ROWS")) o_.verify_rows = atoi(e);
     {   // verify rows (vr_): opts::verify_rows (4..8) and P100E_FN_MTP_ROWS (2..8;
         // below 4 only without a longer lookup verify); the larger wins. Pipe mode: MTP_ROWS (node 0 sizes its snapshots so)
         int v = std::max((int) MTP_ROWS, std::min((int) VERIFY_ROWS_MAX, o_.verify_rows));
+        if (df2_enabled_) v = VERIFY_ROWS_MAX;
         if (const char * e = getenv("P100E_FN_MTP_ROWS")) {
             const int m = std::max(2, std::min((int) MTP_ROWS_MAX, atoi(e)));
-            v = o_.verify_rows > MTP_ROWS ? std::max(v, m) : m;
+            v = (o_.verify_rows > MTP_ROWS || df2_enabled_) ? std::max(v, m) : m;
         }
         vr_ = o_.net_nodes.empty() ? v : MTP_ROWS;
     }
@@ -652,7 +663,7 @@ fn_model::fn_model(const std::string & path, const std::vector<int> & devices, c
     // the draft block (MTP) is blk.<L_> when present: loaded unless off (P100E_FN_MTP=0) or a layer limit is active
     // (debug opts::mtp_with_limit keeps it under a limit: logical layer L_, file blk.<L_file>)
     const bool lim_ok = o.layer_limit <= 0 || L_ == L_file || o.mtp_with_limit;
-    mtp_il_ = (n_nextn == 1 && o.mtp && lim_ok && !(getenv("P100E_FN_MTP") && atoi(getenv("P100E_FN_MTP")) == 0)
+    mtp_il_ = (n_nextn == 1 && o_.mtp && lim_ok && !(getenv("P100E_FN_MTP") && atoi(getenv("P100E_FN_MTP")) == 0)
                && g_.find(bn(L_file, "nextn.eh_proj.weight"))) ? L_ : -1;
     if (mtp_il_ >= 0 && L_ != L_file) { mtp_file_il_ = L_file; printf("fn_model: DEBUG draft block blk.%d as layer %d\n", L_file, L_); }
     NL_ = L_ + (mtp_il_ >= 0 ? 1 : 0);
@@ -775,6 +786,7 @@ fn_model::fn_model(const std::string & path, const std::vector<int> & devices, c
     ar_init();
     rexp_ready();
     vram_prealloc();
+    if (df2_enabled_) df2_init();
     if (o_.n_seq > 1) seq_alloc_extra();   // docs/FN_MULTICHAT.md piece 2 (test only; n_seq 1 allocates nothing here)
 }
 
@@ -783,6 +795,12 @@ fn_model::~fn_model() {
         printf("fn_model: segment graphs: %lld captured (%.0f ms), %lld replays%s\n", (long long) g_captures_, g_capture_ms_,
                (long long) g_replays_, graphs_failed_ ? "; a capture failed, eager from then on" : "");
     drop_seg_graphs();
+    if (df2_) {
+        cudaSetDevice(rk_[0].dev);
+        for (int k = 0; k < 8; ++k) if (df2_taps_[k]) { cudaFree(df2_taps_[k]); df2_taps_[k] = nullptr; }
+        if (df2_emb_d_) { cudaFree(df2_emb_d_); df2_emb_d_ = nullptr; }
+        df2_.reset();
+    }
     if (am_out_) { cudaSetDevice(rk_[0].dev); cudaFree(am_pm_); cudaFree(am_pi_); cudaFree(am_out_); cudaFreeHost(am_h_); cudaFree(am_p_); cudaFreeHost(am_ph_); }
     if (bam_out_) { cudaSetDevice(rk_[0].dev); cudaFree(bam_pm_); cudaFree(bam_pi_); cudaFree(bam_out_); cudaFreeHost(bam_h_); cudaFree(bam_p_); cudaFreeHost(bam_ph_); }
     if (prof_hc_ && hc_n_)
@@ -2381,7 +2399,7 @@ void fn_model::load(const std::vector<int> & devices) {
             S.output_hc_up = upload_weight(S, g_.find("output_hc_up.weight"), "output_hc_up.weight");
             S.output_hc_norm = small(S, "output_hc_norm.weight");
         }
-        if (has_head() && r == 0 && mtp_il_ >= 0 && !dh_ids_.empty()) {   // the draft head's token rows (P100E_FN_DRAFT_VOCAB)
+        if (has_head() && r == 0 && has_spec_rollback() && !dh_ids_.empty()) {   // the draft head's token rows (P100E_FN_DRAFT_VOCAB)
             std::vector<std::pair<int64_t, int64_t>> rg;
             for (int32_t id : dh_ids_) { if (!rg.empty() && rg.back().first + rg.back().second == id) ++rg.back().second; else rg.push_back({id, 1}); }
             const dw w = upload_rows(S, g_.find("output.weight"), "draft_head", rg);
@@ -2400,10 +2418,10 @@ void fn_model::load(const std::vector<int> & devices) {
             CK(cudaMalloc(&S.sq[cur_].mcarry, (size_t) HCDIM_ * 4)); CK(cudaMemset(S.sq[cur_].mcarry, 0, (size_t) HCDIM_ * 4));
             CK(cudaMalloc(&S.sq[cur_].mself, (size_t) HCDIM_ * 4));
             CK(cudaMalloc(&S.mcat, T * HC_ * 2 * E_ * 4));
-            if (PLE_LAYER_ >= 0) CK(cudaMalloc(&S.sq[cur_].ple_snap, (size_t) PLE_HIST_ * HCDIM_ * 4));
             if (o_.verbose && &S == &rk_[0]) printf("fn_model: MTP draft block = layer %d (verify batch <= %d rows%s)\n", mtp_il_, vr_,
                                                                      mtp_tau_ > 0 ? (", draft tau " + std::to_string(mtp_tau_)).c_str() : "");
         }
+        if (has_spec_rollback() && PLE_LAYER_ >= 0) CK(cudaMalloc(&S.sq[cur_].ple_snap, (size_t) PLE_HIST_ * HCDIM_ * 4));
         if (qsa_) {
             const int NB = o_.n_ctx / RATIO_ + 1, T = o_.max_t;
             CK(cudaMalloc(&S.sq[cur_].blk_rpos, (size_t) 3 * NB * 4)); CK(cudaMemset(S.sq[cur_].blk_rpos, 0, (size_t) 3 * NB * 4));
@@ -2520,7 +2538,7 @@ void fn_model::load(const std::vector<int> & devices) {
                 L.ssm_norm = small(S, bn(fil, "ssm_norm.weight"));
                 CK(cudaMalloc(&S.sq[cur_].conv_state[il], (size_t) S.CONVr * 3 * 4)); CK(cudaMemset(S.sq[cur_].conv_state[il], 0, (size_t) S.CONVr * 3 * 4));
                 CK(cudaMalloc(&S.sq[cur_].ssm_state[il], (size_t) S.HVr * DK_ * DV_ * 4)); CK(cudaMemset(S.sq[cur_].ssm_state[il], 0, (size_t) S.HVr * DK_ * DV_ * 4));
-                if (mtp_il_ >= 0) {   // rollback snapshots: the state after row t of a verify batch, t = 0..nsnap-1
+                if (has_spec_rollback()) {   // rollback snapshots: the state after row t of a verify batch, t = 0..nsnap-1
                     if (o_.n_seq > 1 && snap_shared_cap_ == 0) {
                         if (const char * v = getenv("P100E_FN_SNAP_SHARED")) {
                             if (!strcmp(v, "auto")) snap_shared_cap_ = std::max(vr_ - 1, 1);
@@ -3866,24 +3884,28 @@ void fn_model::cpu_init() {
         C.pcie_auto = !strcmp(v, "auto");
         C.pcie = C.pcie_auto ? 0.25f : std::min(1.0f, std::max(0.0f, (float) atof(v)));
     }
-    if (C.pcie_auto || C.pf_limit > 0) {   // the PCIe path's speed: a pinned upload to rank 0's GPU, best of three
+    C.rk.resize(rk_.size());
+    if (C.pcie_auto || C.pf_limit > 0) {   // probe each rank's PCIe link independently (e.g. P100 Gen3 x4 vs 3070 Gen4 x16)
         const size_t pb = (size_t) 64 << 20;
-        void * h = nullptr, * d = nullptr;
-        CK(cudaSetDevice(rk_[0].dev));
-        if (cudaMallocHost(&h, pb) == cudaSuccess && cudaMalloc(&d, pb) == cudaSuccess) {
-            memset(h, 0, pb);
-            double best = 1e9;
-            // the prompt share: more copies, so an idle link has left its low-power state (the 3070 read 3.6 GB/s with 3)
-            for (int i = 0, n = C.pf_limit > 0 ? 12 : 3; i < n; ++i) {
-                const auto t0 = std::chrono::steady_clock::now();
-                CK(cudaMemcpy(d, h, pb, cudaMemcpyHostToDevice));
-                best = std::min(best, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-            }
-            C.bp = (double) pb / best;
-            printf("fn_model: PCIe upload %.1f GB/s\n", C.bp / 1e9);
-        } else (void) cudaGetLastError();
-        if (d) cudaFree(d);
-        if (h) cudaFreeHost(h);
+        for (size_t r = 0; r < rk_.size(); ++r) {
+            void * h = nullptr, * d = nullptr;
+            CK(cudaSetDevice(rk_[r].dev));
+            if (cudaMallocHost(&h, pb) == cudaSuccess && cudaMalloc(&d, pb) == cudaSuccess) {
+                memset(h, 0, pb);
+                double best = 1e9;
+                // the prompt share: more copies, so an idle link has left its low-power state (the 3070 read 3.6 GB/s with 3)
+                for (int i = 0, n = C.pf_limit > 0 ? 12 : 3; i < n; ++i) {
+                    const auto t0 = std::chrono::steady_clock::now();
+                    CK(cudaMemcpy(d, h, pb, cudaMemcpyHostToDevice));
+                    best = std::min(best, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+                }
+                C.rk[r].bp = (double) pb / best;
+                if (r == 0) C.bp = C.rk[0].bp;
+                printf("fn_model: rank %zu PCIe upload %.1f GB/s\n", r, C.rk[r].bp / 1e9);
+            } else (void) cudaGetLastError();
+            if (d) cudaFree(d);
+            if (h) cudaFreeHost(h);
+        }
     }
     C.stats = o_.verbose || (getenv("P100E_FN_CPU_STATS") && atoi(getenv("P100E_FN_CPU_STATS")) != 0);
     C.pool = std::make_unique<fn_cpu_pool>();
@@ -3893,7 +3915,6 @@ void fn_model::cpu_init() {
     }
     CK(cudaSetDevice(rk_[0].dev));
     CK(cudaMallocHost(&C.x, (size_t) o_.max_t * E_ * 4));
-    C.rk.resize(rk_.size());
     for (size_t r = 0; r < rk_.size(); ++r) {
         CK(cudaSetDevice(rk_[r].dev));
         C.devs.push_back(rk_[r].dev);
@@ -3995,7 +4016,8 @@ void fn_model::cpu_pf_plan(rank_state & S, int il) {
         float ms = 0.0f;
         if (cudaEventElapsedTime(&ms, cr.pt0[q], cr.pt1[q]) == cudaSuccess && ms > 0.0f && cr.pt_bytes[q] >= 64.0 * 1048576.0) {
             const double b = cr.pt_bytes[q] / (ms * 1e-3);
-            C.bp = C.bp_n == 0 ? b : 0.7 * C.bp + 0.3 * b; ++C.bp_n;
+            cr.bp = cr.bp_n == 0 ? b : 0.7 * cr.bp + 0.3 * b; ++cr.bp_n;
+            if (r == 0) { C.bp = cr.bp; C.bp_n = cr.bp_n; }
             float st = 0.0f;
             if (used && cudaEventElapsedTime(&st, cr.pn[q], cr.pt1[q]) == cudaSuccess) {
                 ++C.n_fb_fills;
@@ -4005,7 +4027,8 @@ void fn_model::cpu_pf_plan(rank_state & S, int il) {
         cr.pt_rec[q] = false; cr.pn_rec[q] = false;
     }
     cr.pf_skip[k].assign(NEXP_, 0); cr.pf_nskip[k] = 0;
-    if (C.pf_limit <= 0 || C.pf_chunk <= MTP_ROWS || C.pf_chunk > C.pf_limit || C.bp <= 0.0 || il >= (int) C.fq.size()) return;
+    const double rbp = cr.bp > 0.0 ? cr.bp : C.bp;
+    if (C.pf_limit <= 0 || C.pf_chunk <= MTP_ROWS || C.pf_chunk > C.pf_limit || rbp <= 0.0 || il >= (int) C.fq.size()) return;
     static const bool grouped_on = !getenv("P100E_FN_GROUPED") || atoi(getenv("P100E_FN_GROUPED")) != 0;
     if (!grouped_on) return;
     const layer_w & L = S.lw[il];
@@ -4038,7 +4061,7 @@ void fn_model::cpu_pf_plan(rank_state & S, int il) {
             const double per_job = (double) cs[take].rows / C.pf_jobs;   // a job reads the expert's weights only if a row is routed there
             const double c = C.ks * (C.ce * C.pf_jobs * (1.0 - std::exp(-per_job)) + C.cr * cs[take].rows);
             const double l2 = left - (double) cs[take].bytes;
-            if ((cpu + c) * R > C.beta * l2 / C.bp) break;
+            if ((cpu + c) * R > C.beta * l2 / rbp) break;
             cpu += c; left = l2;
         }
     }
@@ -4630,7 +4653,7 @@ std::vector<float> fn_model::forward_n(const std::vector<int32_t> & tokens, int 
     if (prefetch) cpu_pf_set(T, T, 1);   // P100E_FN_CPU_PREFILL: each arena fill serves this chunk
     if (prefetch) for (auto & S : rk_) { CK(cudaSetDevice(S.dev)); prefetch_layer(S, lb_); }
     else if (lend_ && T <= vr_) lend_fill();   // P100E_FN_LEND: decode / verify: landed lent slots join, refill after a reclaim
-    if (mtp_il_ >= 0 && T <= vr_ && PLE_LAYER_ >= 0 && owns(PLE_LAYER_))   // a verify batch may be rolled back: keep the PLE history
+    if (has_spec_rollback() && T <= vr_ && PLE_LAYER_ >= 0 && owns(PLE_LAYER_))   // a verify batch may be rolled back: keep the PLE history
         for (auto & S : rk_) { CK(cudaSetDevice(S.dev)); CK(cudaMemcpyAsync(S.sq[cur_].ple_snap, S.sq[cur_].ple_hist, (size_t) PLE_HIST_ * HCDIM_ * 4, cudaMemcpyDeviceToDevice, S.s)); }
     if (pipe() && !has_embed()) pipe_recv_rows(T);   // blocks for node 0's rows (its layers run meanwhile)
     if (time_on_) tm_mark("embed");
@@ -4768,7 +4791,7 @@ void fn_model::gdn_core_batch(rank_state & S, int il, int T, void * qbuf) {
         const size_t loff = (size_t) il * fast::GDN_NSEQ_CAP;
         m.conv_ptr = reinterpret_cast<float **>(S.gdn_desc_d + S.gdn_off_cptr) + loff;
         m.ssm_ptr  = reinterpret_cast<float **>(S.gdn_desc_d + S.gdn_off_sptr) + loff;
-        if (mtp_il_ >= 0) {
+        if (has_spec_rollback()) {
             m.conv_snap_ptr = reinterpret_cast<float **>(S.gdn_desc_d + S.gdn_off_csnp) + loff;
             m.ssm_snap_ptr  = reinterpret_cast<float **>(S.gdn_desc_d + S.gdn_off_ssnp) + loff;
         }
@@ -5099,7 +5122,7 @@ std::vector<std::vector<float>> fn_model::forward_batch(const std::vector<batch_
     }
     std::vector<int> ids; std::vector<float> wts;
     if (lend_) lend_fill();
-    if (mtp_il_ >= 0 && PLE_LAYER_ >= 0 && owns(PLE_LAYER_))   // every sequence's rows may be rolled back
+    if (has_spec_rollback() && PLE_LAYER_ >= 0 && owns(PLE_LAYER_))   // every sequence's rows may be rolled back
         for (auto & S : rk_) {
             CK(cudaSetDevice(S.dev));
             for (const brow & q : bs_) CK(cudaMemcpyAsync(S.sq[(size_t) q.slot].ple_snap, S.sq[(size_t) q.slot].ple_hist, (size_t) PLE_HIST_ * HCDIM_ * 4, cudaMemcpyDeviceToDevice, S.s));
@@ -5486,6 +5509,7 @@ void fn_model::run_layer(int il, int T, const std::vector<int32_t> & tokens, boo
             if (il == PLE_LAYER_) ple(S, il, tokens);
             seg_run(S, il, 0, T, [&] {
                 hc_mix(S, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject, S.cur, S.inject, T);
+                if (r == 0) df2_tap_capture(S, il, T);
                 if (L.attn) layer_attn(S, il, S.cur, S.part, T, 1); else layer_gdn(S, il, S.cur, S.part, T);
                 if (fl && split && !L.attn) ar_pub(S, r, T);
             });
@@ -5562,6 +5586,7 @@ void fn_model::run_layer(int il, int T, const std::vector<int32_t> & tokens, boo
             CK(cudaSetDevice(S.dev));
             layer_w & L = S.lw[il];
             hc_mix(S, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject, S.cur, S.inject, T);
+            if (r == 0) df2_tap_capture(S, il, T);
             grab("hc_mixed", il, r, S.cur, (int64_t) T * E_);
         }
         tm_mark("hc_mix");
@@ -5580,6 +5605,7 @@ void fn_model::run_layer(int il, int T, const std::vector<int32_t> & tokens, boo
         if (prefetch && il + 1 < le_) prefetch_layer(S, il + 1);   // lands while this layer computes
         if (il == PLE_LAYER_) ple(S, il, tokens);
         hc_mix(S, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject, S.cur, S.inject, T);
+        if (r == 0) df2_tap_capture(S, il, T);
         grab("hc_mixed", il, r, S.cur, (int64_t) T * E_);
         if (r == 0 && pred_stats_on()) pred_capture(1, il, T);
         if (L.attn) layer_attn(S, il, S.cur, S.part, T); else layer_gdn(S, il, S.cur, S.part, T);
@@ -5842,6 +5868,7 @@ void fn_model::lm_mix(int il, int T, const std::vector<int32_t> & tokens, bool p
         CK(cudaSetDevice(S.dev));
         layer_w & L = S.lw[il];
         hc_mix(S, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject, S.cur, S.inject, T);
+        if (r == 0) df2_tap_capture(S, il, T);
     }
     if (time_on_) tm_mark("hc_mix");
     for (int r = 0; r < R; ++r) {
@@ -6067,6 +6094,7 @@ std::vector<float> fn_model::prefill_layer_major(const std::vector<int32_t> & pr
         if (chunk_logits) chunk_logits->push_back(L);
         const auto a = clk::now();
         if (mtp) mtp_catchup(prompt, p_base);
+        if (catchup && df2_) df2_commit(p_base, N);
         add_catchup(a);
         return L;
     }
@@ -6150,6 +6178,13 @@ std::vector<float> fn_model::prefill_layer_major(const std::vector<int32_t> & pr
     std::vector<char> armed(R);
     // P100E_FN_KV_WIN_DELTA: the prompt window may be filled incrementally only inside this loop (cleared on every exit)
     struct win_guard { bool & on; std::vector<rank_state> & rk; int cur; ~win_guard() { on = false; for (auto & S : rk) S.sq[(size_t) cur].kvs_win_il = -1; } } wg{seq().lm_win, rk_, cur_};
+    struct df2_lm_guard { fn_model & m; ~df2_lm_guard() { m.df2_lm_cap_ = false; } } dfg{*this};
+    if (df2_ && catchup) {
+        df2_lm_cap_ = true;
+        df2_lm_win0_ = std::max(0, N - df2_->sliding_window());
+        const size_t n_win = (size_t) (N - df2_lm_win0_);
+        for (int k = 0; k < df2_->n_taps(); ++k) df2_lm_taps_[k].resize(n_win * (size_t) E_);
+    }
     for (auto & S : rk_) S.sq[cur_].kvs_win_il = -1;
     seq().lm_win = true;
     for (int il = lb_; il < le_; ++il) {
@@ -6177,6 +6212,7 @@ std::vector<float> fn_model::prefill_layer_major(const std::vector<int32_t> & pr
                         }
                     }
                     if (ptime_) tm_mark("stage");
+                    df2_lm_row0_ = c0;
                     lm_mix(il, T, ch, prefetch && c == 0, ids, wts);
                     gid.insert(gid.end(), ids.begin(), ids.end()); gwt.insert(gwt.end(), wts.begin(), wts.end());
                     for (int r = 0; r < R; ++r) {
@@ -6231,6 +6267,7 @@ std::vector<float> fn_model::prefill_layer_major(const std::vector<int32_t> & pr
                 if (armed[r]) S.pf_layer[il & 1] = il;
             }
             if (ptime_) tm_mark("stage");
+            df2_lm_row0_ = c0;
             run_layer(il, T, ch, prefetch && c == 0, ids, wts);   // the next layer's prefetch starts with the first chunk
             if (ptime_) pt_ffn_mark(0, 2);
             for (int r = 0; r < R; ++r) {
@@ -6322,6 +6359,12 @@ std::vector<float> fn_model::prefill_layer_major(const std::vector<int32_t> & pr
         time_on_ = false; ptime_ = false;
     }
     vram_trace("layer-major prompt end (head, catch-up)");
+    if (df2_ && catchup) {
+        const auto a = clk::now();
+        df2_lm_cap_ = false;
+        df2_lm_push(p_base, N);
+        add_catchup(a);
+    }
     ++pnc_i_;   // P100E_FN_PROMPT_NC list: the next prompt takes the next width
     return last;
 }
@@ -6329,7 +6372,7 @@ std::vector<float> fn_model::prefill_layer_major(const std::vector<int32_t> & pr
 void fn_model::rollback(int T, int n_keep) {
     if (n_keep < 1 || n_keep > T || T > seq().n_past) throw std::runtime_error("fn_model: rollback out of range");
     if (n_keep == T) return;
-    if (T > vr_ || mtp_il_ < 0) throw std::runtime_error("fn_model: rollback needs the MTP build and T <= verify rows (" + std::to_string(vr_) + ")");
+    if (T > vr_ || !has_spec_rollback()) throw std::runtime_error("fn_model: rollback needs MTP/DFlash2 and T <= verify rows (" + std::to_string(vr_) + ")");
     if (pipe() && !pipe_worker()) {   // driver: node 0 rolls back its layers with the next command
         if (seq().pend_rb_T || seq().pend_reset) pipe_cmd(0, {});   // (never two queued: flush the older one)
         seq().pend_rb_T = T; seq().pend_rb_keep = n_keep;
@@ -6493,11 +6536,11 @@ void fn_model::mtp_catchup(const std::vector<int32_t> & tokens, int p0) {
 
 std::vector<int32_t> fn_model::generate_mtp(const std::vector<int32_t> & prompt, int n_gen, int chunk, int k, mtp_stats & st) {
     using clk = std::chrono::steady_clock;
-    if (mtp_il_ < 0) throw std::runtime_error("fn_model: generate_mtp needs the MTP block");
+    if (mtp_il_ < 0 && !df2_) throw std::runtime_error("fn_model: generate_mtp needs the MTP block or P100E_FN_DFLASH2");
     if (k < 1 || k > vr_ - 1) throw std::runtime_error("fn_model: mtp k must be 1.." + std::to_string(vr_ - 1) + " (P100E_FN_MTP_ROWS)");
     chunk = std::max(1, std::min(chunk, o_.max_t));
     std::vector<int32_t> out;
-    if (seq().n_past == 0) mtp_h_zero();
+    if (seq().n_past == 0) { if (mtp_il_ >= 0) mtp_h_zero(); if (df2_) df2_reset(); }
     std::vector<float> L;
     ple_prefetch(prompt);
     if (!prompt.empty() && layer_major()) {   // P100E_FN_LAYER_MAJOR: every chunk layer by layer, then the catch-ups
@@ -6514,13 +6557,92 @@ std::vector<int32_t> fn_model::generate_mtp(const std::vector<int32_t> & prompt,
         L = forward_n(ch, 1);
         st.t_prompt += std::chrono::duration<double>(clk::now() - a).count();
         a = clk::now();
-        mtp_catchup(ch, p0);
+        if (df2_) {
+            const int win0 = std::max(0, (int) prompt.size() - df2_->sliding_window());
+            if ((int) c0 + (int) ch.size() > win0) df2_commit(p0, (int) ch.size());
+        } else {
+            mtp_catchup(ch, p0);
+        }
         st.t_catchup += std::chrono::duration<double>(clk::now() - a).count();
     }
     if (L.empty() || n_gen < 1) return out;
     int32_t last = host_argmax(L.data(), VOCAB_);
     out.push_back(last);
     int N = seq().n_past;   // position of `last` (not yet through the trunk)
+
+    if (df2_) {
+        // Clean-room DFlash2 parallel block-diffusion loop (1 pass -> up to 7 drafts)
+        static const bool early_ple = ple_async_on() && (!getenv("P100E_FN_PLE_PREFETCH") || atoi(getenv("P100E_FN_PLE_PREFETCH")) != 0);
+        const int max_k = std::min(k, (int) fn_dflash2::N_DRAFTS);
+        std::vector<int32_t> drafts;
+        const bool df2_stats = getenv("P100E_FN_DF2_STATS") && atoi(getenv("P100E_FN_DF2_STATS")) != 0;
+        int df2_hist[fn_dflash2::N_DRAFTS + 1] = {};
+        struct df2_stats_print {
+            bool on; const int * h;
+            ~df2_stats_print() {
+                if (!on) return;
+                printf("fn_dflash2 stats: steps by drafts accepted in a row (0..7):");
+                for (int i = 0; i <= fn_dflash2::N_DRAFTS; ++i) printf(" %d", h[i]);
+                printf("\n");
+            }
+        } df2_sp{df2_stats, df2_hist};
+        auto make_drafts = [&](int32_t anchor, int pos0) {
+            int32_t dt[fn_dflash2::N_DRAFTS];
+            float dp[fn_dflash2::N_DRAFTS];
+            const auto a = clk::now();
+            df2_draft(anchor, pos0, dt, dp);
+            st.t_draft += std::chrono::duration<double>(clk::now() - a).count();
+            st.n_draft++;
+            const float conf = df2_conf_ > 0.0f ? df2_conf_ : mtp_tau_;
+            drafts.assign(1, dt[0]);
+            double cum = dp[0];
+            for (int j = 1; j < max_k; ++j) {
+                cum *= dp[j];
+                if (conf > 0.0f && cum < conf) { st.n_dropped += (max_k - j); break; }
+                drafts.push_back(dt[j]);
+            }
+            if (early_ple) {
+                std::vector<int32_t> b{anchor};
+                b.insert(b.end(), drafts.begin(), drafts.end());
+                ple_prefetch(b);
+            }
+        };
+        make_drafts(last, N);
+        while ((int) out.size() < n_gen) {
+            std::vector<int32_t> batch{last};
+            batch.insert(batch.end(), drafts.begin(), drafts.end());
+            const int T = (int) batch.size();
+            const auto a = clk::now();
+            std::vector<int32_t> g;
+            forward_n(batch, T, &g);
+            st.t_verify += std::chrono::duration<double>(clk::now() - a).count();
+            int acc = 0;
+            while (acc < (int) drafts.size() && g[acc] == drafts[acc]) ++acc;
+            if (df2_stats) ++df2_hist[acc];   // P100E_FN_DF2_STATS: how many drafts in a row each step accepted
+            if (df2_stats && atoi(getenv("P100E_FN_DF2_STATS")) >= 2 && st.steps < 40) {   // 2: the first steps in full
+                printf("fn_dflash2 step %d pos %d anchor %d acc %d | drafts:", st.steps, N, last, acc);
+                for (int32_t d : drafts) printf(" %d", d);
+                printf(" | verify:");
+                for (int32_t v : g) printf(" %d", v);
+                printf("\n");
+            }
+            const int32_t nt = g[acc];
+            st.steps++; st.drafted += (int) drafts.size(); st.accepted += acc;
+            const int n_keep = acc + 1;
+            const int q = std::min(n_keep, n_gen - (int) out.size());
+            rollback(T, q);
+            for (int i = 0; i < acc && (int) out.size() < n_gen; ++i) out.push_back(drafts[i]);
+            if ((int) out.size() < n_gen) out.push_back(nt);
+            if ((int) out.size() >= n_gen) break;
+            const auto ac = clk::now();
+            df2_commit(N, n_keep);
+            st.t_catchup += std::chrono::duration<double>(clk::now() - ac).count();
+            N += n_keep;
+            last = nt;
+            make_drafts(last, N);
+        }
+        return out;
+    }
     const bool dbg = mtp_stats_on();
     std::vector<mtp_dbg_row> drow;   // P100E_FN_MTP_STATS: the full-head rows of the current drafts
     auto drun = [&](const std::vector<int32_t> & t, int p0, int src) {
@@ -6642,7 +6764,7 @@ void fn_model::draft_vocab_init() {
     // (<exe dir>/draft_vocab/, <exe dir>/../tools/draft_vocab/); not found = full head, no error. "0" = full head. The
     // vocab_hash line keeps another model's vocabulary on the full head.
     const char * f = getenv("P100E_FN_DRAFT_VOCAB");
-    if (mtp_il_ < 0 || (f && (!*f || strcmp(f, "0") == 0))) return;
+    if (!has_spec_rollback() || (f && (!*f || strcmp(f, "0") == 0))) return;
     std::string auto_path;
     if (!f) {
         auto_path = default_draft_vocab_path();
@@ -6706,6 +6828,109 @@ void fn_model::local_reset() {
     seq().n_past = 0; seq().toks.clear();
     seq().rope_delta = 0; seq().mm_seen = false; seq().mm = nullptr;
     seq().spans.clear();
+    if (df2_) df2_->reset();
+}
+
+// ---- Clean-room DFlash2 helpers ----
+
+void fn_model::df2_init() {
+    for (int & s : df2_tap_slot_) s = -1;
+    df2_ = std::make_unique<fn_dflash2>();
+    df2_->load(df2_dir_, rk_[0].dev, df2_q4_);
+    if (df2_->hidden_size() != E_) throw std::runtime_error("fn_model: DFlash2 hidden_size mismatch");
+    const auto & taps = df2_->tap_layers();
+    for (size_t k = 0; k < taps.size() && k < 8; ++k) {
+        if (taps[k] < 0 || taps[k] >= L_ || taps[k] >= 64)
+            throw std::runtime_error("fn_model: DFlash2 tap layer out of range");
+        df2_tap_slot_[taps[k]] = (int) k;
+    }
+    rank_state & S = rk_[0];
+    CK(cudaSetDevice(S.dev));
+    for (size_t k = 0; k < taps.size(); ++k) {
+        CK(cudaMalloc(&df2_taps_[k], (size_t) o_.max_t * E_ * sizeof(float)));
+    }
+    CK(cudaMalloc(&df2_emb_d_, (size_t) fn_dflash2::BLOCK_SIZE * E_ * sizeof(float)));
+    // Pre-fill rows 1..7 with embed(mask_token_id) once at load time
+    const gguf_tensor * emb = g_.find("token_embd.weight");
+    const size_t erow = emb->nbytes / emb->ne[1];
+    const int32_t mtok = df2_->mask_token_id();
+    CK(cudaMemcpyAsync(S.qstage, emb->data + (size_t) mtok * erow, erow, cudaMemcpyHostToDevice, S.s));
+    dequant_f32(emb->type, S.qstage, df2_emb_d_ + E_, E_, S.s);
+    for (int i = 2; i < fn_dflash2::BLOCK_SIZE; ++i) {
+        CK(cudaMemcpyAsync(df2_emb_d_ + (size_t) i * E_, df2_emb_d_ + E_, (size_t) E_ * sizeof(float), cudaMemcpyDeviceToDevice, S.s));
+    }
+    CK(cudaStreamSynchronize(S.s));
+}
+
+void fn_model::df2_tap_capture(rank_state & S, int il, int T) {
+    if (!df2_ || il < 0 || il >= 64) return;
+    const int slot = df2_tap_slot_[il];
+    if (slot < 0) return;
+    // RadixArk/Qwen4-35B-A3B-Dflash2 was trained on layer (target+1)'s block-input (S.cur, post hc_mix).
+    // P100E_FN_DF2_TAP_MEAN=1 (for older Flash-Next checkpoints): mean over HC streams of S.res instead.
+    static const bool tap_mean = getenv("P100E_FN_DF2_TAP_MEAN") && atoi(getenv("P100E_FN_DF2_TAP_MEAN")) != 0;
+    const bool mean = tap_mean && HCDIM_ == (int64_t) HC_ * E_;
+    if (mean) df2_hc_mean(S.res, df2_taps_[slot], T, E_, HC_, S.s);
+    const float * src = mean ? df2_taps_[slot] : S.cur;
+    if (!df2_lm_cap_) {
+        if (!mean) CK(cudaMemcpyAsync(df2_taps_[slot], S.cur, (size_t) T * E_ * sizeof(float), cudaMemcpyDeviceToDevice, S.s));
+    } else {
+        const int r0 = std::max(df2_lm_row0_, df2_lm_win0_);
+        const int r1 = df2_lm_row0_ + T;
+        if (r1 > r0) {
+            const int off_src = r0 - df2_lm_row0_;
+            const int off_dst = r0 - df2_lm_win0_;
+            const int cnt = r1 - r0;
+            CK(cudaMemcpyAsync(df2_lm_taps_[slot].data() + (size_t) off_dst * E_,
+                               src + (size_t) off_src * E_,
+                               (size_t) cnt * E_ * sizeof(float), cudaMemcpyDeviceToHost, S.s));
+        }
+    }
+}
+
+void fn_model::df2_lm_push(int p_base, int N) {
+    if (!df2_) return;
+    const int n_win = N - df2_lm_win0_;
+    if (n_win <= 0) return;
+    rank_state & S = rk_[0];
+    CK(cudaSetDevice(S.dev));
+    CK(cudaStreamSynchronize(S.s));
+    const int nt = df2_->n_taps();
+    const int slab = std::min(o_.max_t, 64);
+    for (int off = 0; off < n_win; off += slab) {
+        const int m = std::min(slab, n_win - off);
+        for (int k = 0; k < nt; ++k) {
+            CK(cudaMemcpyAsync(df2_taps_[k], df2_lm_taps_[k].data() + (size_t) off * E_,
+                               (size_t) m * E_ * sizeof(float), cudaMemcpyHostToDevice, S.s));
+        }
+        df2_->push_context_planes(df2_taps_, p_base + df2_lm_win0_ + off, m, S.s);
+    }
+    CK(cudaStreamSynchronize(S.s));
+    for (int k = 0; k < nt; ++k) { std::vector<float>().swap(df2_lm_taps_[k]); }
+}
+
+void fn_model::df2_reset() {
+    if (df2_) df2_->reset();
+}
+
+void fn_model::df2_commit(int pos0, int n) {
+    if (!df2_ || n <= 0) return;
+    rank_state & S = rk_[0];
+    CK(cudaSetDevice(S.dev));
+    df2_->push_context_planes(df2_taps_, pos0, n, S.s);
+}
+
+void fn_model::df2_draft(int32_t anchor_tok, int pos0, int32_t out_tok[7], float out_prob[7]) {
+    if (!df2_) throw std::runtime_error("fn_model: df2_draft called without DFlash2");
+    rank_state & S = rk_[0];
+    CK(cudaSetDevice(S.dev));
+    const gguf_tensor * emb = g_.find("token_embd.weight");
+    const size_t erow = emb->nbytes / emb->ne[1];
+    CK(cudaMemcpyAsync(S.qstage, emb->data + (size_t) anchor_tok * erow, erow, cudaMemcpyHostToDevice, S.s));
+    dequant_f32(emb->type, S.qstage, df2_emb_d_, E_, S.s);
+    const fast::packed_weight & head_pk = (!dh_ids_.empty() && !dh_raw_) ? dh_pk_ : S.output.pk;
+    const int32_t * head_vocab = (!dh_ids_.empty() && !dh_raw_) ? dh_ids_.data() : nullptr;
+    df2_->draft(anchor_tok, pos0, df2_emb_d_, head_pk, head_vocab, S.logits, S.mv_scratch, out_tok, out_prob, S.s);
 }
 
 // ---- sequence slots (docs/FN_MULTICHAT.md piece 2: time-sliced, test only) ----
@@ -6784,14 +7009,14 @@ void fn_model::seq_alloc_extra() {
     if (kvs_cells_ > 0) d_kv = 2.0 * exc * cell_b * n_att;
     else d_kv = 2.0 * o_.n_ctx * cell_b * n_att;
     if (qsa_) { d_kblk = (double) NB_init * IDX_D_ * 4 * n_att; d_ktail = (double) qring_ * IDX_D_ * 4 * n_att; d_blk = 3.0 * NB * 4; }
-    if (PLE_LAYER_ >= 0) d_ple = (double) (PLE_HIST_ + T) * HCDIM_ * 4 + (mtp_il_ >= 0 ? (double) PLE_HIST_ * HCDIM_ * 4 : 0.0);
+    if (PLE_LAYER_ >= 0) d_ple = (double) (PLE_HIST_ + T) * HCDIM_ * 4 + (has_spec_rollback() ? (double) PLE_HIST_ * HCDIM_ * 4 : 0.0);
     if (mtp_il_ >= 0) d_mtp = 2.0 * T * HCDIM_ * 4 + 2.0 * HCDIM_ * 4;
     for (int il = 0; il < NL_; ++il) {
         if (!owns(il)) continue;
         if (S0.lw[(size_t) il].attn) continue;
         d_conv += (double) S0.CONVr * 3 * 4;
         d_ssm += (double) S0.HVr * DK_ * DV_ * 4;
-        if (mtp_il_ >= 0 && snap_shared_cap_ == 0) d_snap += (double) (vr_ - 1) * (S0.HVr * DK_ * DV_ * 4 + S0.CONVr * 3 * 4);
+        if (has_spec_rollback() && snap_shared_cap_ == 0) d_snap += (double) (vr_ - 1) * (S0.HVr * DK_ * DV_ * 4 + S0.CONVr * 3 * 4);
     }
     const double MiB = 1048576.0;
     const std::string kvnote = kvs_cells_ > 0 ? (" (" + std::to_string(exc) + " cells)") : "";
@@ -6818,8 +7043,8 @@ void fn_model::seq_alloc_extra() {
                 CK(cudaMalloc(&D.hn, T * HCDIM_ * 4)); CK(cudaMalloc(&D.mhin, T * HCDIM_ * 4));
                 CK(cudaMalloc(&D.mcarry, (size_t) HCDIM_ * 4)); CK(cudaMemset(D.mcarry, 0, (size_t) HCDIM_ * 4));
                 CK(cudaMalloc(&D.mself, (size_t) HCDIM_ * 4));
-                if (PLE_LAYER_ >= 0) CK(cudaMalloc(&D.ple_snap, (size_t) PLE_HIST_ * HCDIM_ * 4));
             }
+            if (has_spec_rollback() && PLE_LAYER_ >= 0) CK(cudaMalloc(&D.ple_snap, (size_t) PLE_HIST_ * HCDIM_ * 4));
             if (qsa_) { CK(cudaMalloc(&D.blk_rpos, (size_t) 3 * NB * 4)); CK(cudaMemset(D.blk_rpos, 0, (size_t) 3 * NB * 4)); }
             for (int il = 0; il < NL_; ++il) {
                 if (!owns(il)) continue;
@@ -6852,7 +7077,7 @@ void fn_model::seq_alloc_extra() {
                 } else {
                     CK(cudaMalloc(&D.conv_state[il], (size_t) S.CONVr * 3 * 4)); CK(cudaMemset(D.conv_state[il], 0, (size_t) S.CONVr * 3 * 4));
                     CK(cudaMalloc(&D.ssm_state[il], (size_t) S.HVr * DK_ * DV_ * 4)); CK(cudaMemset(D.ssm_state[il], 0, (size_t) S.HVr * DK_ * DV_ * 4));
-                    if (mtp_il_ >= 0 && snap_shared_cap_ == 0) {
+                    if (has_spec_rollback() && snap_shared_cap_ == 0) {
                         CK(cudaMalloc(&D.ssm_snap[il], (size_t) (vr_ - 1) * S.HVr * DK_ * DV_ * 4));
                         CK(cudaMalloc(&D.conv_snap[il], (size_t) (vr_ - 1) * S.CONVr * 3 * 4));
                     }
@@ -7327,7 +7552,7 @@ fn_model::node_plan fn_model::plan_node(int l0, int l1, bool embed, const std::v
                 if (qsa_) q.kv += pg((double) (o_.n_ctx / RATIO_ + 1) * IDX_D_ * 4) + (double) qring_ * IDX_D_ * 4;
             } else {
                 const double conv = (double) CONVr * 3 * 4, ssm = (double) HVr * DK_ * DV_ * 4;   // + vr_ - 1 snapshots each
-                q.state += pg(conv) + pg(ssm) + (mtp_il_ >= 0 ? pg((vr_ - 1) * conv) + pg((vr_ - 1) * ssm) : 0.0);
+                q.state += pg(conv) + pg(ssm) + (has_spec_rollback() ? pg((vr_ - 1) * conv) + pg((vr_ - 1) * ssm) : 0.0);
             }
             fixed_res += 3 * 2097152.0;   // the layer's three resident expert arrays (gate / up / down): page rounding
             // experts of this layer (load_experts' rules)
@@ -7395,8 +7620,10 @@ fn_model::node_plan fn_model::plan_node(int l0, int l1, bool embed, const std::v
             for (const char * n : {"output.weight", "output_hc_down.weight", "output_hc_up.weight"})
                 if (const gguf_tensor * t = g_.find(n)) q.head += pg(fn_upload_bytes(t));
             q.head += (double) HCDIM_ * 4;
-            if (r == 0 && mtp_il_ >= 0 && !dh_ids_.empty())   // the draft head's subset rows (P100E_FN_DRAFT_VOCAB)
+            if (r == 0 && has_spec_rollback() && !dh_ids_.empty())   // the draft head's subset rows (P100E_FN_DRAFT_VOCAB)
                 if (const gguf_tensor * t = g_.find("output.weight")) q.head += pg(fn_upload_bytes(t) * dh_ids_.size() / (double) t->ne[1]);
+            if (r == 0 && df2_enabled_)
+                q.head += (df2_q4_ ? 168.0 : 296.0) * 1048576.0;
         }
         const double other = q.dense + q.kv + q.state + q.head + q.buf + fixed_res;
         q.max_slots = max_own;

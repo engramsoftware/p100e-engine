@@ -30,6 +30,7 @@ add_library(p100e_core STATIC
     src/tp_train.cu
     src/tp_deep.cu
     src/fn_model.cu
+    src/fn_dflash2.cu
     src/fn_ar.cu
     src/fn_qsa.cu
     src/fn_cpu_pool.cpp
@@ -98,6 +99,9 @@ target_include_directories(p100e-ckpt-policy-test PRIVATE server)
 
 add_executable(p100e-fn-cpu-pool-test tests/fn_cpu_pool_test.cu)
 target_link_libraries(p100e-fn-cpu-pool-test p100e_core)
+add_executable(p100e-fn-dflash2-test tests/fn_dflash2_test.cu)
+target_link_libraries(p100e-fn-dflash2-test p100e_core)
+
 # CPU-only speed / accuracy bench of the pool: bw | pool | acc (see the file)
 add_executable(p100e-fn-cpu-pool-bench tests/fn_cpu_pool_bench.cpp src/fn_cpu_pool.cpp)
 target_include_directories(p100e-fn-cpu-pool-bench PRIVATE src third_party/ggml)

@@ -113,7 +113,7 @@ public:
             if (p.rexp_connect_s > 0) o.rexp_connect_s = p.rexp_connect_s;
         }
         m_ = std::make_unique<fn_model>(p.model_path, p.devices, o);
-        if (p.mtp_k > 0 && !m_->has_mtp()) throw std::runtime_error("fn: the model has no MTP (nextn) block; run with MTP off");
+        if (p.mtp_k > 0 && !m_->has_mtp() && !m_->has_dflash2()) throw std::runtime_error("fn: the model has no MTP (nextn) block or DFlash2; run with MTP off");
         if (p.mtp_k > m_->verify_rows() - 1)   // pipe mode keeps MTP_ROWS (or P100E_FN_MTP_ROWS < k + 1)
             throw std::runtime_error("fn: mtp k " + std::to_string(p.mtp_k) + " needs verify rows >= " + std::to_string(p.mtp_k + 1) + " (P100E_FN_MTP_ROWS; not in pipe mode)");
         info_.n_vocab = m_->vocab();
@@ -463,7 +463,7 @@ public:
             throw std::runtime_error("prefill after generation is not supported (seq_keep(0) first)");
         if ((int) toks_.size() + (int) tokens.size() > p_.n_ctx) throw std::runtime_error("context full");
         const auto t0 = clk::now();
-        if (m_->n_past() == 0 && m_->has_mtp()) m_->mtp_h_zero();
+        if (m_->n_past() == 0) { if (m_->has_mtp()) m_->mtp_h_zero(); if (m_->has_dflash2()) m_->df2_reset(); }
         std::vector<float> L;
         // P100E_FN_SHORT_READ: a piece of at most N tokens runs in forwards
         // of the verify rows (decode-sized: decode attention / KV-streaming gather, segment graphs, lent slots filled),
@@ -483,13 +483,14 @@ public:
             if (pl != plan_.end() && (size_t) (*pl - p0) < seg) seg = (size_t) (*pl - p0);
             if (!short_read && m_->layer_major() && seg > (size_t) chunk) {   // P100E_FN_LAYER_MAJOR (docs/FLAGS.md), one segment
                 const std::vector<int32_t> sg(tokens.begin() + c0, tokens.begin() + c0 + seg);
-                L = m_->prefill_layer_major(sg, chunk, m_->has_mtp());
+                L = m_->prefill_layer_major(sg, chunk, m_->has_mtp() || m_->has_dflash2());
                 c0 += seg;
             } else {
                 const size_t c1 = c0 + std::min(seg, (size_t) chunk);
                 const std::vector<int32_t> ch(tokens.begin() + c0, tokens.begin() + c1);
                 L = m_->forward_n(ch, 1);
                 if (m_->has_mtp()) m_->mtp_catchup(ch, p0);
+                if (m_->has_dflash2()) m_->df2_commit(p0, (int) ch.size());
                 c0 = c1;
             }
             const double t_run = secs(ts) * 1e3;
@@ -540,13 +541,16 @@ public:
         }
         if ((int) toks_.size() + rows > p_.n_ctx) throw std::runtime_error("context full");
         const auto t0 = clk::now();
-        if (m_->n_past() == 0 && m_->has_mtp()) m_->mtp_h_zero();
+        if (m_->n_past() == 0) { if (m_->has_mtp()) m_->mtp_h_zero(); if (m_->has_dflash2()) m_->df2_reset(); }
         // segments end on the planned checkpoints (as prefill_); an image always whole (a planned
         // position inside one - open_cached_ plans none - would be skipped); each segment one forward_mm, layer-major
         // when P100E_FN_LAYER_MAJOR is on and it is longer than a chunk (as prefill_)
         std::vector<float> L;
         std::string pt_seg;
-        const auto mtp_cb = [&](int p0, const std::vector<int32_t> & ch) { m_->mtp_catchup(ch, p0); };
+        const auto mtp_cb = [&](int p0, const std::vector<int32_t> & ch) {
+            if (m_->has_mtp()) m_->mtp_catchup(ch, p0);
+            if (m_->has_dflash2()) m_->df2_commit(p0, (int) ch.size());
+        };
         size_t pi = 0;
         int off = 0;   // rows of in[pi] (text) already fed
         while (pi < in.size()) {
@@ -566,7 +570,7 @@ public:
                 n += take; off += take;
                 if (off == q.n_tok) { ++pi; off = 0; }
             }
-            L = m_->has_mtp() ? m_->forward_mm(seg, mtp_cb, chunk_, true) : m_->forward_mm(seg, {}, chunk_, false);
+            L = (m_->has_mtp() || m_->has_dflash2()) ? m_->forward_mm(seg, mtp_cb, chunk_, true) : m_->forward_mm(seg, {}, chunk_, false);
             const double t_run = secs(ts) * 1e3;
             const auto tk = clk::now();
             if (pl != plan_.end() && m_->n_past() == *pl) ck_save_(seq);
@@ -840,13 +844,48 @@ public:
         auto & lk_prop_ = S.lk_prop; const int arm_k_ = S.arm_k;
         if (S.arm_tau >= 0.0f) m_->set_mtp_tau(S.arm_tau);   // P100E_FN_MTP_ARMS: this request's tau (several slots)
         std::vector<int32_t> drafts;
-        if (!m_->has_mtp() || p_.mtp_k == 0) return drafts;
+        if ((!m_->has_mtp() && !m_->has_dflash2()) || p_.mtp_k == 0) return drafts;
         if (last_ != op::prefill && last_ != op::keep) throw std::runtime_error("draft() must follow prefill() or keep()");
+        int n_open = 0;
+        for (const slot_st & q : sl_) if (q.open) ++n_open;
         if (const int scap = m_->snap_shared_cap(); scap > 0) {
-            int n_open = 0;
-            for (const slot_st & q : sl_) if (q.open) ++n_open;
             if (n_open > 1) k_max = std::min(k_max, std::max(1, scap / n_open));
         }
+        if (m_->has_dflash2()) {
+            // Single shared DFlash2 ring buffer: draft solo requests; skip during concurrent multi-chat (until per-slot rings)
+            if (n_open > 1 && !m_->has_mtp()) return drafts;
+            if (n_open == 1) {
+                const auto t0 = clk::now();
+                const int N = (int) toks_.size();   // position of `next`
+                lk_n_ = 0;
+                dp_.clear();
+                if (last_ == op::keep && !step_.empty()) {
+                    m_->df2_commit(N - (int) step_.size(), (int) step_.size());
+                }
+                int32_t dt[7]; float dp[7];
+                m_->df2_draft(next, N, dt, dp);
+                st_.n_draft_runs++;
+                const int k = std::min({k_max, p_.mtp_k, arm_k_, 7});
+                const float conf = m_->df2_conf() > 0.0f ? m_->df2_conf() : m_->mtp_tau();
+                if (k > 0) {
+                    drafts.push_back(dt[0]);
+                    double cum = dp[0];
+                    dp_.push_back((float) cum);
+                    for (int j = 1; j < k; ++j) {
+                        cum *= dp[j];
+                        if (conf > 0.0f && cum < conf) break;
+                        drafts.push_back(dt[j]);
+                        dp_.push_back((float) cum);
+                    }
+                }
+                lk_src_ = false; lk_n_ = (int) drafts.size();
+                st_.n_drafted += (int64_t) drafts.size();
+                st_.t_draft_s += secs(t0);
+                last_ = op::draft;
+                return drafts;
+            }
+        }
+        if (!m_->has_mtp()) return drafts;
         const auto t0 = clk::now();
         const int N = (int) toks_.size();   // position of `next`
         lk_n_ = 0;
@@ -921,7 +960,7 @@ public:
 
     // cumulative draft-head probabilities of the last draft() list (P100E_FN_MTP_TAU > 0 only; else unknown)
     std::vector<float> draft_probs(int seq) const override {
-        if (seq < 0 || seq >= (int) sl_.size() || m_->mtp_tau() <= 0.0f) return {};
+        if (seq < 0 || seq >= (int) sl_.size() || (m_->mtp_tau() <= 0.0f && m_->df2_conf() <= 0.0f)) return {};
         return sl_[(size_t) seq].dp;
     }
     engine_stats stats() const override { return st_; }
