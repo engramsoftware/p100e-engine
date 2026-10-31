@@ -926,6 +926,15 @@ void vision_encoder::set_scratch_source(std::function<std::vector<scratch_region
 #endif
 }
 
+size_t vision_encoder::native_scratch_bytes(int n_tokens) const {
+#ifdef P100E_HAVE_NVIT
+    return p_->nv ? p_->nv->scratch_bytes(n_tokens) : 0;
+#else
+    (void) n_tokens;
+    return 0;
+#endif
+}
+
 bool vision_encoder::native() const {
 #ifdef P100E_HAVE_NVIT
     return (bool) p_->nv;

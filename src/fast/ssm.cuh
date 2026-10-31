@@ -63,19 +63,32 @@ void gdn_layer(const float * x, const float * a, const float * b, const float * 
 // T = 1 step (no snapshots, dense rows) is ONE launch (gdn_step1_k), bit-identical to the two (same PTX op order; engine
 // check: p100e-run --ab "P100E_GDN_FUSE=0/P100E_GDN_FUSE=1" with a prompt and --gen, every decode step hashed).
 
-// Several sequences in one call (batched multi-session decode / MTP verify). Rows of all sequences are
+// Several sequences in one call (batched multi-sequence decode / verify). Rows of all sequences are
 // stacked dense: x [Ttot][C], a / b [Ttot][Hv] (decay / beta may alias them), z [Ttot][Hv*D], y scratch [Ttot][C],
-// out [Ttot][Hv][D]; sequence i owns rows row0..row0+T-1 (T = 1..4) and its states live in a slot pool. Device
-// descriptor seqs [nseq][4] = (row0, T, state slot, first snapshot slot). Each sequence gets bitwise the result of its
-// own gdn_layer call (T tokens, qbuf rows row0.. of a Ttot-row a16 buffer; snapshots: as conv_snap / ssm_snap there,
-// starting at its snapshot slot). Graph friendly: only seqs (device) varies between steps of one (Ttot, nseq, maxT).
+// out [Ttot][Hv][D]; sequence i owns rows row0..row0+T-1 (T = 1..8, every T taking exactly the path a solo
+// gdn_layer picks: rows 128 fused, T 1..8) and its states live in a slot pool or (pointer mode) at its own
+// pointers. Device descriptor: hdr (one int32: nseq) followed by seqs [GDN_NSEQ_CAP][4] = (row0, T, state slot,
+// first snapshot slot); entries past nseq are skipped. Each sequence gets bitwise the result of its own
+// gdn_layer call (T tokens, w.gate 0 or 1, qbuf rows row0.. of a Ttot-row a16 buffer; snapshots: as conv_snap /
+// ssm_snap there, starting at its snapshot slot). Graph friendly: with nseq_dev = 1 the launch shape depends
+// only on (maxT, Ttot) (fixed grid z = GDN_NSEQ_CAP) and only the device descriptor varies between steps; with
+// nseq_dev = 0, nseq comes from the host field and the grid z is nseq (the pre-existing shape).
+constexpr int GDN_NSEQ_CAP = 16;   // grid z of gdn_layer_multi in device-nseq mode (blocks past nseq exit)
 struct gdn_multi {
-    const int32_t * seqs = nullptr;   // device [nseq][4]
-    int nseq = 0, Ttot = 0, maxT = 0;   // maxT: upper bound of any sequence's T (sizes the prep grid)
-    float * conv_base = nullptr; size_t conv_slot = 0;   // conv state of slot s = conv_base + s * conv_slot (floats)
-    float * ssm_base = nullptr;  size_t ssm_slot = 0;    // ssm state of slot s = ssm_base + s * ssm_slot
+    const int32_t * hdr = nullptr;     // device nseq header: nseq = *hdr (nseq_dev mode); null: use m.nseq
+    const int32_t * seqs = nullptr;   // device [GDN_NSEQ_CAP][4] sequence entries (entries past nseq unused)
+    int nseq = 0, Ttot = 0, maxT = 0;   // maxT: upper bound of any sequence's T (sizes the prep grid; 1..8)
+    bool nseq_dev = false;             // 1: nseq read from *hdr, grid z = GDN_NSEQ_CAP (fixed launch shape);
+                                       // 0: nseq from this field, grid z = nseq
+    float * conv_base = nullptr; size_t conv_slot = 0;   // pool mode: conv state of slot s = conv_base + s * conv_slot (floats)
+    float * ssm_base = nullptr;  size_t ssm_slot = 0;    // pool mode: ssm state of slot s = ssm_base + s * ssm_slot
     float * conv_snap = nullptr; float * ssm_snap = nullptr;   // this layer's snapshot slot 0 (nullptr: no snapshots);
                                                                // slot i at + i * C * 3 / + i * Hv * D * D
+    // pointer mode (pool strides do not fit: each sequence's state / snapshots live at their own addresses):
+    float ** conv_ptr = nullptr;       // device [GDN_NSEQ_CAP] conv state pointer of each sequence's slot
+    float ** ssm_ptr = nullptr;        // device [GDN_NSEQ_CAP] ssm state pointer
+    float ** conv_snap_ptr = nullptr;  // device [GDN_NSEQ_CAP] this sequence's conv snapshot pool (null entry: none)
+    float ** ssm_snap_ptr = nullptr;   // device [GDN_NSEQ_CAP] its ssm snapshot pool; snapshot slot j at + j * C * 3 / + j * Hv * D * D
 };
 void gdn_layer_multi(const float * x, const float * a, const float * b, const float * z, const GdnWeights & w,
                      const gdn_multi & m, float * y, float * decay, float * beta, float * out, int Hk, int Hv, int D,

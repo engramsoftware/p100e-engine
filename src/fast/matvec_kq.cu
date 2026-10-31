@@ -188,8 +188,11 @@ static __device__ __forceinline__ void kq_decode(
     }
 }
 
-template <ggml_type type, int ncols_dst, int nwarps, int VA, bool r2 = false>
-static __global__ void __launch_bounds__(WARP_SIZE*nwarps, 4*(KQ_NWARPS/nwarps))
+// MINB > 0 (P100E_MV_KQ_MINB): min blocks per SM for __launch_bounds__ instead of 4*(KQ_NWARPS/nwarps).
+// It only changes the register cap (the default caps 2-warp blocks at 128 registers, and the 4-column Q6_K kernel of the
+// Flash-Next LM head spills 128 bytes there), never the FP operations: bit-identical.
+template <ggml_type type, int ncols_dst, int nwarps, int VA, bool r2 = false, int MINB = 0>
+static __global__ void __launch_bounds__(WARP_SIZE*nwarps, MINB > 0 ? MINB : 4*(KQ_NWARPS/nwarps))
 mul_mat_vec_kq(
         const char * __restrict__ vx, const half2 * __restrict__ aq, const half2 * __restrict__ ads,
         float * __restrict__ dst, const int ngroups, const int row_bytes,
@@ -324,6 +327,19 @@ static void kq_launch(const char * vx, const half2 * aq, const half2 * ads, floa
     int nw = forced == 1 || forced == 2 || forced == 4 ? forced : 2;
     while (nw > 1 && ngroups < WARP_SIZE*nw) {
         nw /= 2;
+    }
+    // P100E_MV_KQ_MINB = 2..6 (default 0 = the classic bound): 3-4 column launches of 2-warp blocks with that many min
+    // blocks per SM (4 -> up to 255 registers); same bits
+    static const int kq_minb = getenv("P100E_MV_KQ_MINB") ? atoi(getenv("P100E_MV_KQ_MINB")) : 0;
+    if (ncols_dst >= 3 && nw == 2 && kq_minb >= 2 && kq_minb <= 6) {
+        const dim3 b2(WARP_SIZE, 2, 1);
+        switch (kq_minb) {
+            case 2: mul_mat_vec_kq<type, ncols_dst, 2, VA, r2, 2><<<grid, b2, 0, stream>>>(vx, aq, ads, dst, ngroups, row_bytes, stride_col_aq, stride_col_ads, stride_col_dst); return;
+            case 3: mul_mat_vec_kq<type, ncols_dst, 2, VA, r2, 3><<<grid, b2, 0, stream>>>(vx, aq, ads, dst, ngroups, row_bytes, stride_col_aq, stride_col_ads, stride_col_dst); return;
+            case 4: mul_mat_vec_kq<type, ncols_dst, 2, VA, r2, 4><<<grid, b2, 0, stream>>>(vx, aq, ads, dst, ngroups, row_bytes, stride_col_aq, stride_col_ads, stride_col_dst); return;
+            case 5: mul_mat_vec_kq<type, ncols_dst, 2, VA, r2, 5><<<grid, b2, 0, stream>>>(vx, aq, ads, dst, ngroups, row_bytes, stride_col_aq, stride_col_ads, stride_col_dst); return;
+            default: mul_mat_vec_kq<type, ncols_dst, 2, VA, r2, 6><<<grid, b2, 0, stream>>>(vx, aq, ads, dst, ngroups, row_bytes, stride_col_aq, stride_col_ads, stride_col_dst); return;
+        }
     }
     switch (nw) {
         case 1:

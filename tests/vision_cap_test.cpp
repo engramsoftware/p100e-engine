@@ -1,6 +1,6 @@
 // detail "low" (per-image token cap = min_tokens) must give the same token grid with both encoders.
 // Part 1, no GPU: vision_cap_size targets (1920x1080 -> 1075 tokens, 2000x1000 -> 1058, the mtmd path's counts; the
-// native path used to preprocess straight to the cap and got 1008 / 990, below min_tokens).
+// native path must match them).
 // Part 2, with --mmproj M --vocab V [--device D]: synthetic images through vision_encoder twice, native (nvit on D) and
 // mtmd (CUDA D), at detail "low" and uncapped: grids must match the expected counts and each other; prints the cosine
 // of the two embeddings (they differ by mtmd's own numerical error).
@@ -65,7 +65,7 @@ int main(int argc, char ** argv) {
         const int tok = tw / 32 * (th / 32);
         int fw, fh, ow, oh;
         nvit::smart_size(tw, th, MIN, MAX, fw, fh);          // the encoder's own preprocessing keeps it (one resample)
-        nvit::smart_size(c.w, c.h, MIN, MIN, ow, oh);        // the old native path: straight to the cap
+        nvit::smart_size(c.w, c.h, MIN, MIN, ow, oh);        // the native path: straight to the cap
         int nw, nh;
         nvit::smart_size(c.w, c.h, MIN, MAX, nw, nh);
         printf("%dx%d low: resample %s to %dx%d = %d tokens (expected %d; old native path %dx%d = %d); full %dx%d = %d\n",

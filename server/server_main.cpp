@@ -21,6 +21,16 @@
 //   --p100e-fn-pipe-layers k   fn: node 0 runs layers [0, k) (default auto)
 //   --p100e-fn-slots a,b|auto  fn: resident experts per layer per GPU (auto: what fits each GPU)
 //   --p100e-fn-max-t N         fn: prefill chunk rows (default 512; 0 = -ub)
+//   --p100e-fn-conv-cache-mib N fn: conversation cache in host RAM (checkpoints + parked attention rows of several
+//                              conversations; a prompt resumes from the best of them). Default -1 = env
+//                              P100E_FN_CONV_CACHE_MIB, else half the RAM free after load above the RAM reserve, at
+//                              most 8192; 0 = off
+//   --p100e-fn-conv-cache-n N  fn: conversations kept, the active one included (default 4; env P100E_FN_CONV_CACHE_N)
+//   --p100e-fn-lookup-max N    fn: prompt-lookup drafts, up to N (1..7) per step (0 = off, default)
+//   --p100e-fn-rexp-listen h:p fn: remote expert tier: wait here for p100e-fn-expert-server --connect
+//   --p100e-fn-rexp-max-t N    fn: forwards of at most N rows use node 1 (default 4)
+//   --p100e-fn-rexp-sum        fn: node 1 returns per-row sums (fewer bytes, not bit-equal)
+//   --p100e-fn-rexp-connect-s S fn: how long to wait for node 1 (default 1800)
 //   --p100e-no-engine          no GPU: only the text endpoints (tokenize / templates / count tokens / props)
 //   --p100e-print-ids          log the prompt and generated token ids of every task
 //   --p100e-refcheck           rerun every greedy task as plain greedy decoding and log IDENTICAL / MISMATCH
@@ -53,9 +63,15 @@
 
 int p100e_parse_test(common_params & params, const std::string & file);   // parse_test.cpp
 #include "server_opts.h"
+#include "ckpt_policy.h"
 
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
+#include <ctime>
+#include <mutex>
 #include <clocale>
+#include <cstdlib>
 #include <cstring>
 #include <exception>
 #include <signal.h>
@@ -117,6 +133,15 @@ static server_http_context::handler_t ex_wrapper(server_http_context::handler_t 
 }
 
 // removes the --p100e-* flags from argv (into g_p100e_opts); false on a bad flag
+// set an environment variable for engine_tp (it reads its tuning switches from the environment)
+static void p100e_export_env(const char * name, const char * value) {
+#if defined(_WIN32)
+    _putenv_s(name, value);
+#else
+    setenv(name, value, 1);
+#endif
+}
+
 static bool parse_p100e_args(int argc, char ** argv, std::vector<char *> & rest) {
     auto & o = g_p100e_opts;
     rest.push_back(argv[0]);
@@ -202,6 +227,9 @@ static bool parse_p100e_args(int argc, char ** argv, std::vector<char *> & rest)
         } else if (a == "--p100e-fn-max-t") {
             if (!(v = need(i))) return false;
             o.fn_max_t = atoi(v);
+        } else if (a == "--p100e-fn-lookup-max") {
+            if (!(v = need(i))) return false;
+            o.fn_lookup_max = atoi(v);
         } else if (a == "--p100e-fn-pipe-nodes") {
             if (!(v = need(i))) return false;
             std::string s = v;
@@ -213,6 +241,17 @@ static bool parse_p100e_args(int argc, char ** argv, std::vector<char *> & rest)
             if (!(v = need(i))) return false;
             std::string s = v;
             for (size_t p0 = 0; p0 <= s.size();) { const size_t c = s.find(',', p0); const std::string x = s.substr(p0, c == std::string::npos ? std::string::npos : c - p0); o.fn_slots.push_back(x == "auto" ? -1 : atoi(x.c_str())); if (c == std::string::npos) break; p0 = c + 1; }
+        } else if (a == "--p100e-fn-rexp-listen") {
+            if (!(v = need(i))) return false;
+            o.fn_rexp_listen = v;
+        } else if (a == "--p100e-fn-rexp-max-t") {
+            if (!(v = need(i))) return false;
+            o.fn_rexp_max_t = atoi(v);
+        } else if (a == "--p100e-fn-rexp-connect-s") {
+            if (!(v = need(i))) return false;
+            o.fn_rexp_connect_s = atoi(v);
+        } else if (a == "--p100e-fn-rexp-sum") {
+            o.fn_rexp_sum = true;
         } else if (a == "--p100e-no-engine") {
             o.no_engine = true;
         } else if (a == "--p100e-print-ids") {
@@ -255,9 +294,54 @@ static bool parse_p100e_args(int argc, char ** argv, std::vector<char *> & rest)
         } else if (a == "--p100e-ckpt-budget-mb") {
             if (!(v = need(i))) return false;
             o.ckpt_budget_mb = (size_t) atoll(v);
+        } else if (a == "--p100e-fn-conv-cache-mib") {
+            if (!(v = need(i))) return false;
+            o.fn_conv_cache_mb = atoll(v);
+        } else if (a == "--p100e-fn-conv-cache-n") {
+            if (!(v = need(i))) return false;
+            o.fn_conv_cache_n = atoi(v);
+        } else if (a == "--p100e-ckpt-tail") {
+            if (!(v = need(i))) return false;
+            if (!p100e::ckpol::parse_ckpt_tail(v, o.ckpt_tail)) {
+                fprintf(stderr, "error: --p100e-ckpt-tail needs an integer 0..64, got '%s'\n", v);
+                return false;
+            }
+            p100e_export_env("P100E_CKPT_TAIL", v);   // engine_tp reads it (server_context.cpp stays untouched)
+        } else if (a == "--p100e-disk-pf-tps") {
+            if (!(v = need(i))) return false;
+            o.disk_pf_tps = atoi(v);
+            if (o.disk_pf_tps < 1) {
+                fprintf(stderr, "error: --p100e-disk-pf-tps needs a positive integer, got '%s'\n", v);
+                return false;
+            }
+            p100e_export_env("P100E_DISK_PF_TPS", v);
+        } else if (a == "--p100e-cache-dir") {
+            if (!(v = need(i))) return false;
+            o.cache_dir = v;
+        } else if (a == "--p100e-cache-disk-mb") {
+            if (!(v = need(i))) return false;
+            o.cache_disk_mb = (size_t) atoll(v);
         } else if (a == "--p100e-decode-share") {
             if (!(v = need(i))) return false;
             o.decode_share = atof(v);
+        } else if (a == "--p100e-adapt-chunk") {
+            if (!(v = need(i))) return false;
+            o.adapt_chunk = atoi(v) != 0;
+        } else if (a == "--p100e-chunk-rows") {
+            if (!(v = need(i))) return false;
+            o.chunk_rows = atoi(v);
+        } else if (a == "--p100e-chunk-recent-s") {
+            if (!(v = need(i))) return false;
+            o.chunk_recent_s = atof(v);
+        } else if (a == "--p100e-short-bypass") {
+            if (!(v = need(i))) return false;
+            o.short_bypass = atoi(v) != 0;
+        } else if (a == "--p100e-bypass-rows") {
+            if (!(v = need(i))) return false;
+            o.bypass_rows = atoi(v);
+        } else if (a == "--p100e-bypass-max") {
+            if (!(v = need(i))) return false;
+            o.bypass_max = atoi(v);
         } else if (a == "--p100e-pool-tokens") {
             if (!(v = need(i))) return false;
             o.pool_tokens = atoll(v);
@@ -277,8 +361,75 @@ static bool parse_p100e_args(int argc, char ** argv, std::vector<char *> & rest)
     return true;
 }
 
+// Wall-clock markers. The fork's log prefix is a timer that starts at process launch ("258.35.679.684"), so a
+// past incident cannot be matched to a time of day. Rather than edit the fork's common_log, we write a "WALLCLOCK <UTC>"
+// line at startup and every 60 s; any log line is then findable to within a minute (nearest marker + the timer
+// difference gives it exactly). Existing lines are unchanged. P100E_WALLCLOCK=0 turns the markers off.
+static bool wallclock_enabled() {
+    const char * e = getenv("P100E_WALLCLOCK");
+    return !(e && e[0] != 0 && atoi(e) == 0);
+}
+static void log_wallclock() {
+    char buf[32];
+    const std::time_t t = std::time(nullptr);
+    std::tm tm_utc{};
+#ifdef _WIN32
+    gmtime_s(&tm_utc, &t);
+#else
+    gmtime_r(&t, &tm_utc);
+#endif
+    std::strftime(buf, sizeof(buf), "%Y-%m-%dT%H:%M:%SZ", &tm_utc);
+    SRV_INF("WALLCLOCK %s\n", buf);
+}
+
+static void print_p100e_help() {
+    fprintf(stderr,
+        "p100e options (stripped before llama-server flags; run --help for llama-server flags too):\n"
+        "  --p100e-help                     print these p100e options and exit\n"
+        "  --p100e-devices 0,1              GPU indices to use (1 to 4 GPUs)\n"
+        "  --p100e-split a,b,...            relative per-GPU split weights (e.g. 2,1,1)\n"
+        "  --p100e-engine tp|fn             engine: tp (dense/27B) or fn (MoE: Qwen4 / Flash-Next; auto)\n"
+        "  --p100e-kv f16|q8_0|q4_0         attention KV cache type (default: q8_0)\n"
+        "  --p100e-mtp K                    MTP speculative drafts per step (0 = off; default: 3)\n"
+        "  --p100e-mtp-tau T                adaptive draft threshold (default: 0.5; 0 = always K)\n"
+        "  --p100e-fn-slots a,b|auto        fn: resident experts per layer per GPU (auto = fit VRAM)\n"
+        "  --p100e-fn-max-t N               fn: prefill chunk rows (default: 512)\n"
+        "  --p100e-fn-conv-cache-mib N      fn: conversation cache RAM budget in MiB (0 = off)\n"
+        "  --p100e-fn-conv-cache-n N        fn: max cached conversations (default: 4)\n"
+        "  --p100e-fn-lookup-max N          fn: prompt-lookup drafts per step (0..7; 0 = off)\n"
+        "  --p100e-pool-tokens N            tp: override KV pool token capacity\n"
+        "  --p100e-margin-mb N              tp: VRAM reserve per GPU in MiB (default: 512)\n"
+        "  --p100e-host-budget-mb N         tp: pinned host RAM prompt-cache budget in MiB\n"
+        "  --p100e-cache-dir PATH           tp: disk prompt-cache directory\n"
+        "  --p100e-vision-device N          GPU index for --mmproj vision encoder\n"
+        "  --p100e-no-remote-images         refuse http(s) image URLs (allow data: URIs only)\n"
+        "  --p100e-selftest [builtin|file]  run built-in self-test and exit\n"
+        "\n");
+}
+
 int main(int argc, char ** argv) {
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--p100e-help")) {
+            print_p100e_help();
+            return 0;
+        }
+        if (!strcmp(argv[i], "-h") || !strcmp(argv[i], "--help")) {
+            print_p100e_help();
+            break;
+        }
+    }
     std::setlocale(LC_NUMERIC, "C");
+    // P100E_EAGER=1 (VRAM lock): CUDA_MODULE_LOADING=EAGER, every kernel's code loaded into each GPU when
+    // the CUDA context is created instead of on its first launch (CUDA 12's default LAZY). Must be set before the first
+    // CUDA call; an existing CUDA_MODULE_LOADING wins. Off by default: measured on the 27B server it takes 318 MiB more
+    // per GPU than LAZY + the startup warm-up (which loads the kernels that are actually used),
+    if (!getenv("CUDA_MODULE_LOADING") && getenv("P100E_EAGER") && atoi(getenv("P100E_EAGER")) != 0) {
+#ifdef _WIN32
+        _putenv_s("CUDA_MODULE_LOADING", "EAGER");
+#else
+        setenv("CUDA_MODULE_LOADING", "EAGER", 1);
+#endif
+    }
 
     std::vector<char *> rest;
     if (!parse_p100e_args(argc, argv, rest)) {
@@ -312,6 +463,7 @@ int main(int argc, char ** argv) {
             const std::string s = a;
             np_given = np_given || s == "-np" || s == "--parallel" || s.rfind("--parallel=", 0) == 0;
         }
+        g_p100e_opts.np_explicit = np_given;
         if (!np_given || params.n_parallel < 1) {
             params.n_parallel = np_given ? 1 : 3;
         }
@@ -324,6 +476,10 @@ int main(int argc, char ** argv) {
 
     SRV_INF("p100e-server (fork %s, build %s), engine: devices %zu, MTP %d\n", P100E_FORK_DIR_STR,
             llama_build_info(), g_p100e_opts.devices.size(), g_p100e_opts.mtp_k);
+    const bool wallclock_on = wallclock_enabled();
+    if (wallclock_on) {
+        log_wallclock();
+    }
     {   // exposure beyond this machine: warnings only (existing clients keep working)
         const std::string & h = params.hostname;
         const bool local = h == "127.0.0.1" || h == "localhost" || h == "::1" || h.rfind("127.", 0) == 0 ||
@@ -445,6 +601,19 @@ int main(int argc, char ** argv) {
 
     SRV_INF("listening on %s\n", ctx_http.listening_address.c_str());
 
+    std::mutex wc_mtx;
+    std::condition_variable wc_cv;
+    bool wc_stop = false;
+    std::thread wallclock_thread;
+    if (wallclock_on) {
+        wallclock_thread = std::thread([&]() {
+            std::unique_lock<std::mutex> lk(wc_mtx);
+            while (!wc_cv.wait_for(lk, std::chrono::seconds(60), [&] { return wc_stop; })) {
+                log_wallclock();
+            }
+        });
+    }
+
     std::atomic<int> selftest_rc{0};
     std::thread selftest_thread;
     if (!g_p100e_opts.selftest.empty()) {
@@ -460,6 +629,14 @@ int main(int argc, char ** argv) {
     ctx_server.start_loop();
 
     clean_up();
+    {
+        std::lock_guard<std::mutex> lk(wc_mtx);
+        wc_stop = true;
+    }
+    wc_cv.notify_all();
+    if (wallclock_thread.joinable()) {
+        wallclock_thread.join();
+    }
     if (selftest_thread.joinable()) {
         selftest_thread.join();
     }

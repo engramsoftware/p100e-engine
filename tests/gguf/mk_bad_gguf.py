@@ -32,7 +32,7 @@ cases = {
     'align_zero': build([kv_u32('general.alignment', 0)], [('t', [16], F32_T, 0)], align=32),
     'align_not_pow2': build([kv_u32('general.alignment', 24)], [('t', [16], F32_T, 0)], align=24),
     'align_string': build([kv_str('general.alignment', '32')], [('t', [16], F32_T, 0)]),
-    # 2^32 * 2^32 rows of 4 bytes wraps the old int64 product to 0 -> passed the old EOF check
+    # 2^32 * 2^32 rows of 4 bytes wraps a naive int64 product to 0 -> a naive EOF check passes
     'dims_wrap': build([], [('t', [1, 1 << 32, 1 << 32], F32_T, 0)]),
     'dim_zero': build([], [('t', [16, 0], F32_T, 0)]),
     'dim_huge': build([], [('t', [1 << 63], F32_T, 0)]),

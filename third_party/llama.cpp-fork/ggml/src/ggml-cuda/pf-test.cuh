@@ -1,7 +1,7 @@
 #pragma once
 
-// Test-only switch shared by the Kmic-68 prefill ports (pf-xchg, pf-gemm, pf-attn). One definition for all three
-// (REVIEW-ALL B1): header-only and self-contained, so tests/test-pf-xchg-kernels.cu can still compile pf-xchg.cuh
+// Test-only switch shared by the Kmic-68 prefill ports (pf-xchg, pf-gemm, pf-attn). One definition for all three:
+// header-only and self-contained, so tests/test-pf-xchg-kernels.cu can still compile pf-xchg.cuh
 // on its own.
 //
 //   GGML_PF_TEST_ANY_ARCH  TEST ONLY, default unset (= 0, off). Never set it on a serving machine.

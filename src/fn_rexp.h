@@ -1,5 +1,5 @@
 // Remote expert tier for fn_model: node 0 (for example 2 x P100) runs the whole
-// Flash-Next model as before; node 1 (for example RTX 3070 + GTX 1660) holds a set of Q4 routed experts per
+// Flash-Next model; node 1 (for example RTX 3070 + GTX 1660) holds a set of Q4 routed experts per
 // layer that node 0 does not have resident and computes them on request. One round trip per layer per forward: node 0
 // routes, sends the FFN input rows that need node-1 experts + (expert, rows) jobs in ONE message, runs its own experts
 // meanwhile, and adds node 1's outputs into the same combine as its own rows (fn_model.cu, rexp_*).

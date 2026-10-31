@@ -1,7 +1,7 @@
 # Flash-Next remote expert tier
 
 ## What it is
-`p100e-fn-run` (node 0, for example 2 x P100) runs the whole Qwen3.8-Flash-Next model as before: every layer,
+`p100e-fn-run` (node 0, for example 2 x P100) runs the whole Qwen3.8-Flash-Next model: every layer,
 the embedding, the head, the MTP draft block, the KV cache, the PLE table, its resident and adaptive expert cache.
 `p100e-fn-expert-server` (node 1, for example an RTX 3070 + GTX 1660) holds extra Q4 routed experts that
 node 0 does not have resident, and computes them on request. It loads only those expert tensors from its own copy of
@@ -38,6 +38,15 @@ $env:P100E_REXP_SPIN_US="2000"
     --connect <node-0-ip>:29500 --devices 0,1 --slots auto,auto --swap-gpus 0 --once
 ```
 `--merge-gu --spin-sync` on node 1 are optional (no measurable change on the real link).
+
+## Through p100e-server
+The server can be node 0 too, so apps get the tier. Start it with the same environment as the `p100e-fn-run` command
+above and add `--p100e-engine fn --p100e-fn-rexp-listen 0.0.0.0:29500 --p100e-fn-rexp-sum`, then start node 1 as
+above. The load waits for node 1 (`--p100e-fn-rexp-connect-s`, default 1800). Off by default; `engine_tp` never uses it.
+
+## With the CPU pool
+Set `P100E_FN_CPU=1` on node 0 and misses node 1 does not hold run on node 0's CPU in the same layer, instead of over
+PCIe. Their rows sit behind node 1's in the combine. Node 0 waits for the CPU pool, then for node 1's reply.
 
 ## Switches (all off unless noted)
 Node 0, `p100e-fn-run`:
@@ -78,5 +87,5 @@ Node 1, `p100e-fn-expert-server <gguf> --connect host:port`:
 | `--once`, `--verbose`, `--connect-s S` | | Exit after one session; timing per GPU; connect window. |
 
 Byte plan (always on): every cudaMalloc of 1 MiB or more takes whole 2 MiB pages; the plan counts
-that, so `--slots auto` no longer OOMs at the prefetch arenas.
+that, so `--slots auto` does not run out of memory at the prefetch arenas.
 

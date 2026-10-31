@@ -15,11 +15,12 @@
 // draft), so every earlier entry just writes its K / V rows (eh_proj + allreduce + attn_norm + wk / wv + k_norm + rope +
 // append: ~15 % of the block's GEMM work and no attention); the prompt runs in ubatch chunks, each followed by the
 // KV-only rows of its entries, then one full T = 1 run (the fused / graphed draft step) for the first generated token.
-// P100E_MTP_KV_ONLY=0: the old catch-up (the whole block over all P + 1 entries in one per-op run, P + 1 <= max_batch).
+// P100E_MTP_KV_ONLY=0: the full catch-up (the whole block over all P + 1 entries in one per-op run, P + 1 <= max_batch).
 #pragma once
 
 #include "tp_model.h"
 
+#include <array>
 #include <map>
 
 namespace p100e {
@@ -45,6 +46,8 @@ public:
     void carry_save_row(int seq, int row);   // the carry = h input row `row` (after h_from_main: a step's last row)
     void carry_load(int seq);
     void carry_drop(int seq);
+    // after a warm-up (VRAM lock): no carries left, h buffers back to zeros (as at load)
+    void scrub();
     // prompt cache checkpoints / session files: a sequence's saved carry <-> host (n_embd floats,
     // synchronous). carry_to_host returns false (and writes zeros) when the sequence has no carry.
     bool carry_to_host(int seq, float * dst);
@@ -65,8 +68,9 @@ public:
     // forward over exactly these tokens: entry p0+i = (tokens[i], h_{p0+i-1}) with h_{p0-1} = h input row 0 (the carry:
     // h_zero(0) before the first chunk) and h_{p0}.. = the main model's hn rows 0..T-2. Writes the nextn KV rows only;
     // afterwards h input row 0 = hn row T-1 (the carry for the next chunk, or the h of the first generated token's run).
-    // Ends with a sync of every rank.
-    void catchup_kv(const std::vector<int32_t> & tokens, int p0);
+    // Ends with a sync of every rank. h_row0: the forward's hn row of tokens[0] (tp_model::forward_subs, a forward of
+    // several chunks: the chunk's offset in it; 0 for a forward over exactly these tokens).
+    void catchup_kv(const std::vector<int32_t> & tokens, int p0, int h_row0 = 0);
 
     // draft LM head over the first n ids of `ranked` (most frequent first; n rounded down to a multiple of 128 so
     // every GPU gets an aligned slice). n <= 0 or n >= vocab: the full output head.
@@ -104,7 +108,7 @@ private:
     // [T][W] block in S.c (the rmsnorm needs the whole half; a straddling rank norms both); fused: + S.aq = a16 of it.
     // Returns S.c
     const float * eh_slice(int r, int T, bool fused);
-    bool halves_ = false;   // R = 2: rank 0 the embedding half, rank 1 the hidden half (no slice, the old kernels)
+    bool halves_ = false;   // R = 2: rank 0 the embedding half, rank 1 the hidden half (no slice)
     void head(int r, const float * h, bool prequant);   // LM head (full or subset) on h (one row) + pick/confidence; prequant: S.aq = a16(h)
     int32_t collect();                             // combine the ranks' (max, idx, sum, 2nd) -> token, last_p_
     int32_t collect_at(const void * c, float & p, float & margin) const;   // c = the ranks' entries
@@ -121,11 +125,20 @@ private:
     void * conf_h_ = nullptr;                        // pinned host copies: [R] single run, [R + R i + r] run_multi row i
     bool fuse_ = true, graph_ = true;
     std::vector<dgraph> graphs_;
-    bool graph_failed_ = false;
+    // graphs whose capture/instantiate failed, by key {multi, T, from_main|nseq, slot, mr, sig, q8f}: that key stays eager (no retry
+    // every step), the graphs captured for other keys keep being used
+    std::vector<std::array<int, 7>> graph_bad_;
+    bool graph_is_bad(const std::array<int, 7> & k) const { for (const auto & b : graph_bad_) if (b == k) return true; return false; }
     int n_sub_ = 0;                                  // draft vocabulary size (0 = full head)
     std::vector<std::vector<int32_t>> sub_ids_;      // per rank: local row -> token id (subset head)
     float last_p_ = 1.0f, last_margin_ = 0.0f;
     std::map<int, std::vector<float *>> carry_;      // per sequence: saved h input row 0 per rank ([E] on the h ranks)
+    // carry buffers (VRAM lock): one block per rank allocated at load (P100E_MTP_CARRY_POOL buffers, default 256), recycled
+    // through a free list; more than that falls back to single (guarded) allocations, which are recycled too
+    std::vector<std::vector<float *>> carry_free_;   // per rank
+    std::vector<float *> carry_blk_;                 // per rank: the load-time block
+    std::vector<std::vector<float *>> carry_extra_;  // per rank: allocations beyond the block (freed in the destructor)
+    float * carry_get(int r);
 };
 
 struct mtp_stats {
@@ -183,7 +196,7 @@ struct mtp_piece {
 // before the prompt) is zeroed only on a fresh context (n_past() == 0); on a continued one it is the h of the context's
 // last row, which every generate_mtp(pieces) leaves in place when it returns, so a follow-up turn on the same context
 // (generate_mtp(pieces) again, nothing else run on m in between) drafts like the first. Only the acceptance depends on
-// it: the ids are plain greedy's either way. P100E_MTP_CARRY_ZERO=1 (debug): always zero it (the old behaviour).
+// it: the ids are plain greedy's either way. P100E_MTP_CARRY_ZERO=1 (debug): always zero it.
 std::vector<int32_t> generate_mtp(tp_model & m, tp_mtp & d, const std::vector<mtp_piece> & prompt, int n_gen,
                                   const mtp_opts & o, mtp_stats & st);
 // fixed k drafts per step

@@ -1,6 +1,8 @@
 #include <chrono>
+#include <cuda_fp16.h>
 // p100e-fast-matvec-bench: p100e::fast::matvec on the exact tensor-parallel decode shards of a qwen35 GGUF.
 //
+// --synthetic (no model file): see synthetic_main below.
 // usage: p100e-fast-matvec-bench model.gguf [--rank 0] [--ranks 2] [--reps 40] [--tmax 4] [--sweep] [--only str]
 //                                [--skip-big] [--variant v]
 // Slices every decode weight of rank `rank` exactly like tp_model::load_rows (same row / input-column ranges),
@@ -14,6 +16,7 @@
 // verify pays) for wrcp and every wrm geometry / K-phase split (matvec_wrm.cu), with the number of outputs whose bits
 // differ from the T = 1 call on that column (CSWEEP lines; any difference is a failure), and per T the step totals for
 // wrcp, the default wrm and the best wrm geometry per shape (CSUM lines). --wrm 0 runs the main table on wrcp.
+// --cdef: --csweep with only wrcp / q8_wrt and the default kernel (no geometry sweep): bits, CSUM / VERIFY TOTAL lines.
 // Per group also (INV line): tinv = outputs of the T = tmax call whose column j differs (bits) from the T = 1 call on
 // column j, pqbits = outputs of matvec_prequantized (T = 1) that differ from matvec (T = 1), pq us = the prequantized
 // GEMV alone (what the fused decode pays, its producers write the a16 activation). CAT lines: the concatenated weights
@@ -149,10 +152,169 @@ static double max_rel(const std::vector<float> & y, const std::vector<float> & r
     return mx > 0 ? me / mx : me;
 }
 
+// ---------------------------------------------------------------------------------------------------------------
+// --synthetic: all-formats kernel bench with no model file.  Random but valid weights per GGUF format (random quantized
+// codes, small finite f16 scales), packed through pack_weight exactly like the loader, matvec() timed at T = 1 and T = 4
+// only.  The point: one short GPU window answers "which formats are slow, and by how much" (percent of the in-situ read
+// ceiling, and T=4 time / T=1 time = what an MTP verify step pays per extra column).
+// usage: p100e-fast-matvec-bench --synthetic [--types q4_0,q6_k,...] [--shapes 5120x8704,...] [--reps 30]
+//   shapes are n_inxn_out.  Default types: Q4_0 Q4_1 Q4_K Q5_K Q6_K Q8_0 Q3_K IQ4_XS.  Default shapes: the per-GPU
+//   (2-way TP) shapes of the 27B model.
+struct syn_type { const char * name; uint32_t type; };
+static const syn_type SYN_TYPES[] = {
+    {"Q4_0", GGML_TYPE_Q4_0}, {"Q4_1", GGML_TYPE_Q4_1}, {"Q4_K", GGML_TYPE_Q4_K}, {"Q5_K", GGML_TYPE_Q5_K},
+    {"Q6_K", GGML_TYPE_Q6_K}, {"Q8_0", GGML_TYPE_Q8_0}, {"Q3_K", GGML_TYPE_Q3_K}, {"IQ4_XS", GGML_TYPE_IQ4_XS},
+};
+struct syn_shape { int64_t n_in, n_out; const char * what; };
+static const syn_shape SYN_SHAPES[] = {
+    {5120, 8704, "ffn gate/up"}, {8704, 5120, "ffn_down"}, {5120, 5120, "in-proj"}, {3072, 5120, "ssm_out/attn_out"},
+    {5120, 124160, "output head"},
+};
+
+static uint64_t syn_rng_state = 0x9E3779B97F4A7C15ull;
+static uint32_t syn_rand() {   // xorshift64*
+    syn_rng_state ^= syn_rng_state >> 12; syn_rng_state ^= syn_rng_state << 25; syn_rng_state ^= syn_rng_state >> 27;
+    return (uint32_t) ((syn_rng_state * 0x2545F4914F6CDD1Dull) >> 32);
+}
+static void syn_put_f16(uint8_t * p) {   // small finite positive scale in [0.002, 0.02]
+    const float f = 0.002f + 0.018f * (syn_rand() & 0xffff) / 65535.0f;
+    const __half h = __float2half(f);
+    memcpy(p, &h, 2);
+}
+// one raw GGUF block with random codes and valid scales
+static void syn_block(uint32_t type, uint8_t * b, size_t size) {
+    for (size_t i = 0; i < size; ++i) b[i] = (uint8_t) syn_rand();
+    switch (type) {
+        case GGML_TYPE_Q4_0: case GGML_TYPE_Q8_0: syn_put_f16(b); break;                       // d
+        case GGML_TYPE_Q4_1: syn_put_f16(b); syn_put_f16(b + 2); break;                        // d, m
+        case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: syn_put_f16(b); syn_put_f16(b + 2); break;   // d, dmin (scales: 12 free bytes)
+        case GGML_TYPE_Q3_K: syn_put_f16(b + 108); break;                                      // d at the end
+        case GGML_TYPE_Q6_K: syn_put_f16(b + 208); break;                                      // d at the end (int8 scales free)
+        case GGML_TYPE_IQ4_XS: syn_put_f16(b); break;                                          // d (scales_h/l free)
+        default: break;
+    }
+}
+
+static int synthetic_main(int argc, char ** argv) {
+    int reps = 30;
+    std::string types_f, shapes_f;
+    for (int i = 1; i < argc; ++i) {
+        if (!strcmp(argv[i], "--reps") && i + 1 < argc) reps = std::max(3, atoi(argv[++i]));
+        else if (!strcmp(argv[i], "--types") && i + 1 < argc) types_f = argv[++i];
+        else if (!strcmp(argv[i], "--shapes") && i + 1 < argc) shapes_f = argv[++i];
+    }
+    auto lower = [](std::string x) { for (auto & c : x) c = (char) tolower((unsigned char) c); return x; };
+    std::vector<syn_type> types;
+    if (types_f.empty()) types.assign(std::begin(SYN_TYPES), std::end(SYN_TYPES));
+    else {
+        size_t p = 0;
+        while (p <= types_f.size()) {
+            size_t q = types_f.find(',', p); if (q == std::string::npos) q = types_f.size();
+            const std::string t = lower(types_f.substr(p, q - p));
+            bool ok = false;
+            for (auto & st : SYN_TYPES) if (lower(st.name) == t) { types.push_back(st); ok = true; }
+            if (!ok && !t.empty()) fprintf(stderr, "unknown type '%s' (known: Q4_0 Q4_1 Q4_K Q5_K Q6_K Q8_0 Q3_K IQ4_XS)\n", t.c_str());
+            p = q + 1;
+        }
+    }
+    std::vector<syn_shape> shapes;
+    if (shapes_f.empty()) shapes.assign(std::begin(SYN_SHAPES), std::end(SYN_SHAPES));
+    else {
+        size_t p = 0;
+        while (p <= shapes_f.size()) {
+            size_t q = shapes_f.find(',', p); if (q == std::string::npos) q = shapes_f.size();
+            long long a = 0, b = 0;
+            if (sscanf(shapes_f.substr(p, q - p).c_str(), "%lldx%lld", &a, &b) == 2 && a > 0 && b > 0) shapes.push_back({a, b, "custom"});
+            else if (q > p) fprintf(stderr, "bad shape '%s' (want n_inxn_out, e.g. 5120x8704)\n", shapes_f.substr(p, q - p).c_str());
+            p = q + 1;
+        }
+    }
+    if (types.empty() || shapes.empty()) { fprintf(stderr, "nothing to run\n"); return 1; }
+
+    cudaDeviceProp prop; CK(cudaGetDeviceProperties(&prop, 0));
+    cudaStream_t s; CK(cudaStreamCreate(&s));
+    printf("device: %s (sm_%d%d, %d SMs)  synthetic, reps %d, T = 1 and 4\n", prop.name, prop.major, prop.minor, prop.multiProcessorCount, reps);
+    printf("SYN %-7s %-11s %-17s %-8s %2s %9s %8s %7s %7s %8s\n", "type", "shape", "what", "kernel", "T", "us/call", "MB", "GB/s", "%ceil", "T4/T1");
+    const auto t_start = std::chrono::steady_clock::now();
+    struct res { std::string type, shape, what, kernel; double us1, us4, mb, gbs1, pc1, pc4, ratio; };
+    std::vector<res> all;
+    for (auto & st : types) for (auto & sh : shapes) {
+        char shape_s[32]; snprintf(shape_s, sizeof shape_s, "%lldx%lld", (long long) sh.n_in, (long long) sh.n_out);
+        const qtype_info & ti = get_type_info(st.type);
+        if (sh.n_in % ti.blck != 0 || !fast::has_fast_path(st.type)) {
+            printf("SKIP %s %s: n_in not a multiple of the block size %d or no fast path\n", st.name, shape_s, (int) ti.blck); continue;
+        }
+        const int64_t n_in = sh.n_in, n_out = sh.n_out;
+        const size_t rb0 = (size_t) (n_in / ti.blck) * ti.size, bytes = rb0 * (size_t) n_out;
+        const size_t stride = fast::pack_row_stride(st.type, n_in, n_out);
+        // pool of 128 random rows tiled over the weight (speed does not depend on the values)
+        const int POOL = 128;
+        std::vector<uint8_t> pool((size_t) POOL * stride, 0);
+        for (int r = 0; r < POOL; ++r) for (int64_t b = 0; b < n_in / ti.blck; ++b) syn_block(st.type, pool.data() + (size_t) r * stride + (size_t) b * ti.size, ti.size);
+        std::vector<uint8_t> host(stride * (size_t) n_out);
+        for (int64_t r = 0; r < n_out; ++r) memcpy(host.data() + (size_t) r * stride, pool.data() + (size_t) (r % POOL) * stride, stride);
+        const int C = bytes >= (size_t) 200 << 20 ? 1 : (int) std::min<size_t>(512, std::max<size_t>(2, ((size_t) 48 << 20) / bytes + 1));
+        std::vector<fast::packed_weight> pw(C);
+        std::vector<void *> dp(C, nullptr);
+        bool ok = true;
+        for (int c = 0; c < C && ok; ++c) {
+            if (cudaMalloc(&dp[c], host.size()) != cudaSuccess) { printf("SKIP %s %s: out of device memory (%zu MB)\n", st.name, shape_s, bytes >> 20); cudaGetLastError(); ok = false; break; }
+            CK(cudaMemcpy(dp[c], host.data(), host.size(), cudaMemcpyHostToDevice));
+            pw[c] = fast::pack_weight(st.type, dp[c], n_in, n_out, s, stride);
+            if (!pw[c].data || pw[c].bytes == 0) { printf("SKIP %s %s: packer refused (bytes 0)\n", st.name, shape_s); ok = false; }
+        }
+        float * d_x = nullptr, * d_y = nullptr; void * d_scr = nullptr;
+        double us[5] = {0, 0, 0, 0, 0}, ceil_us = 0; const char * kn = "?";
+        if (ok) {
+            CK(cudaMalloc(&d_x, (size_t) 8 * n_in * 4)); CK(cudaMalloc(&d_y, (size_t) 8 * n_out * 4));
+            CK(cudaMalloc(&d_scr, fast::matvec_scratch_bytes(n_in, 8)));
+            std::vector<float> hx((size_t) 8 * n_in);
+            for (auto & v : hx) { float u = 0; for (int k = 0; k < 4; ++k) u += (syn_rand() & 0xffff) / 65535.0f - 0.5f; v = u * 1.7f; }
+            CK(cudaMemcpy(d_x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+            kn = fast::kernel_name(pw[0]);
+            for (int T : {1, 4}) {
+                int k = 0;
+                us[T] = 1000.0 * time_ms(s, reps, [&] { fast::matvec(pw[k], d_x, d_y, T, d_scr, s); k = (k + 1) % C; });
+                CK(cudaGetLastError());
+            }
+            ceil_us = memread_same_us(s, reps, bytes);
+        }
+        for (void * p : dp) if (p) cudaFree(p);
+        cudaFree(d_x); cudaFree(d_y); cudaFree(d_scr);
+        if (!ok) continue;
+        res R{st.name, shape_s, sh.what, kn, us[1], us[4], bytes / 1e6, 0, 0, 0, 0};
+        R.gbs1 = bytes / (us[1] * 1e-6) / 1e9;
+        R.pc1 = us[1] > 0 ? 100.0 * ceil_us / us[1] : 0; R.pc4 = us[4] > 0 ? 100.0 * ceil_us / us[4] : 0;
+        R.ratio = us[1] > 0 ? us[4] / us[1] : 0;
+        for (int T : {1, 4}) {
+            const double g = us[T] > 0 ? bytes / (us[T] * 1e-6) / 1e9 : 0;
+            char rs[32] = ""; if (T == 4) snprintf(rs, sizeof rs, "x%.2f", R.ratio);
+            printf("SYN %-7s %-11s %-17s %-8s %2d %9.2f %8.2f %7.1f %6.1f%% %8s\n", st.name, shape_s, sh.what, kn, T, us[T], bytes / 1e6, g,
+                   T == 1 ? R.pc1 : R.pc4, rs);
+        }
+        fflush(stdout);
+        all.push_back(R);
+    }
+    std::sort(all.begin(), all.end(), [](const res & a, const res & b) { return a.ratio > b.ratio; });
+    printf("\nTABLE sorted by worst T=4/T=1 ratio (~1.0 = extra columns nearly free; ~4 = no sharing; %%ceil = in-situ plain-read time / kernel time)\n");
+    printf("%-7s %-11s %-17s %-8s | %9s %9s %7s | %7s %7s | %6s\n", "type", "shape", "what", "kernel", "us T=1", "us T=4", "MB", "%ceil1", "%ceil4", "T4/T1");
+    for (auto & r : all)
+        printf("%-7s %-11s %-17s %-8s | %9.2f %9.2f %7.2f | %6.1f%% %6.1f%% | %6.2f\n", r.type.c_str(), r.shape.c_str(), r.what.c_str(), r.kernel.c_str(),
+               r.us1, r.us4, r.mb, r.pc1, r.pc4, r.ratio);
+    std::sort(all.begin(), all.end(), [](const res & a, const res & b) { return a.pc1 < b.pc1; });
+    printf("\nTABLE2 sorted by lowest T=1 %%ceil (the slow formats at decode)\n");
+    for (auto & r : all)
+        printf("%-7s %-11s %-17s %-8s | %9.2f us %7.1f GB/s %6.1f%% ceil\n", r.type.c_str(), r.shape.c_str(), r.what.c_str(), r.kernel.c_str(), r.us1, r.gbs1, r.pc1);
+    printf("\nelapsed %.1f s\n", std::chrono::duration<double>(std::chrono::steady_clock::now() - t_start).count());
+    return 0;
+}
+
 int main(int argc, char ** argv) {
-    if (argc < 2) { fprintf(stderr, "usage: %s model.gguf [--rank r] [--ranks R] [--reps N] [--tmax T] [--sweep] [--only s] [--skip-big] [--variant v]\n", argv[0]); return 1; }
+    for (int i = 1; i < argc; ++i) if (!strcmp(argv[i], "--synthetic")) return synthetic_main(argc, argv);   // no model file
+    if (argc < 2) { fprintf(stderr, "usage: %s model.gguf [--rank r] [--ranks R] [--reps N] [--tmax T] [--sweep] [--csweep|--cdef] [--only s] [--skip-big] [--variant v]\n", argv[0]); return 1; }
     int rank = 0, R = 2, reps = 40, tmax = 4, force_variant = 0;
-    bool sweep = false, skip_big = false, calib = false, csweep = false, ptx_ab = false, ptx_env = false;
+    bool q6x_ab = false, q6x_only = false;
+    bool sweep = false, skip_big = false, calib = false, csweep = false, cdef = false, ptx_ab = false, ptx_env = false;
     int ptx_rounds = 5;
     double warm_s = 0;
     int wrm_main = 1;
@@ -164,11 +326,14 @@ int main(int argc, char ** argv) {
         else if (!strcmp(argv[i], "--tmax") && i + 1 < argc) tmax = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--sweep")) sweep = true;
         else if (!strcmp(argv[i], "--csweep")) csweep = true;
+        else if (!strcmp(argv[i], "--cdef")) { csweep = true; cdef = true; }   // --csweep with only wrcp/q8_wrt + the default
         else if (!strcmp(argv[i], "--wrm") && i + 1 < argc) wrm_main = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--skip-big")) skip_big = true;
         else if (!strcmp(argv[i], "--calib")) calib = true;
         else if (!strcmp(argv[i], "--only") && i + 1 < argc) only = argv[++i];
         else if (!strcmp(argv[i], "--variant") && i + 1 < argc) force_variant = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--q6x")) q6x_ab = true;          // q6r3 vs q6x repack A/B per Q6_K shape (q6-repack)
+        else if (!strcmp(argv[i], "--q6x-only")) { q6x_ab = true; q6x_only = true; }   // ... and skip the other per-shape work
         else if (!strcmp(argv[i], "--ptx")) ptx_ab = true;           // A/B the inline-PTX mv_wrp (levels 0 / 1 / 2) per shape
         else if (!strcmp(argv[i], "--ptx-env")) ptx_env = true;      // leave P100E_MVWRP_Q* from the environment in force
         else if (!strcmp(argv[i], "--ptx-rounds") && i + 1 < argc) ptx_rounds = std::max(1, atoi(argv[++i]));
@@ -329,6 +494,62 @@ int main(int argc, char ** argv) {
         return n;
     };
     int fails = 0;
+    // --q6x: q6r3 weights (q6h 2, every T on mv_wrm) vs the same weights repacked in place to q6x (dec_q6x), prequantized
+    // T = 1..tmax: bits (every output must match) and us (interleaved rounds, min per arm); totals weighted by launches
+    double q6x_old[9] = {0}, q6x_new[9] = {0};
+    auto q6x_ab_run = [&](const char * tag, const std::string & name, std::vector<fast::packed_weight> & pw, int64_t n_in,
+                          int64_t n_out, size_t bytes, int launches) {
+        const int C = (int) pw.size();
+        const size_t rbs = fast::row_stride(pw[0]), pb = rbs * (size_t) n_out;
+        std::vector<fast::packed_weight> px(pw);
+        for (int c = 0; c < C; ++c) {
+            void * p; CK(cudaMalloc(&p, pb));
+            CK(cudaMemcpy(p, pw[c].data, pb, cudaMemcpyDeviceToDevice));
+            if (!fast::q6x_repack(p, n_out, n_in, rbs, true, s)) { fprintf(stderr, "q6x_repack failed\n"); exit(1); }
+            px[c].data = p;
+        }
+        float * dx; float * dy; void * dq;
+        CK(cudaMalloc(&dx, (size_t) 8 * n_in * 4)); CK(cudaMalloc(&dy, (size_t) 8 * n_out * 4));
+        CK(cudaMalloc(&dq, fast::matvec_scratch_bytes(n_in, 8)));
+        std::vector<float> hx((size_t) 8 * n_in);
+        srand(777);
+        for (auto & v : hx) { float u = 0; for (int k = 0; k < 4; ++k) u += rand() / (float) RAND_MAX - 0.5f; v = u * 1.7f; }
+        CK(cudaMemcpy(dx, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+        const fast::mv_tune_t saved = fast::mv_tune;
+        fast::mv_tune.variant = 0; fast::mv_tune.q6h = 2;
+        for (int T = 1; T <= tmax; ++T) {
+            fast::matvec_quantize(dx, n_in, T, dq, s);
+            std::vector<float> yo((size_t) T * n_out), yn((size_t) T * n_out);
+            auto run = [&](std::vector<fast::packed_weight> & w, int x, std::vector<float> & out) {
+                fast::mv_tune.q6x = x;
+                CK(cudaMemset(dy, 0xff, (size_t) T * n_out * 4));
+                fast::matvec_prequantized(w[0], dx, dq, dy, T, s);
+                CK(cudaStreamSynchronize(s)); CK(cudaGetLastError());
+                CK(cudaMemcpy(out.data(), dy, out.size() * 4, cudaMemcpyDeviceToHost));
+            };
+            run(pw, 0, yo); run(px, 1, yn);
+            long long nb = 0;
+            for (size_t i = 0; i < yo.size(); ++i) nb += memcmp(&yo[i], &yn[i], 4) != 0;
+            if (nb) ++fails;
+            double uo = 1e30, un = 1e30;
+            for (int rd = 0; rd < std::max(3, ptx_rounds); ++rd) {
+                int k = 0;
+                fast::mv_tune.q6x = 0;
+                uo = std::min(uo, 1000.0 * time_ms(s, reps, [&] { fast::matvec_prequantized(pw[k], dx, dq, dy, T, s); k = (k + 1) % C; }));
+                k = 0;
+                fast::mv_tune.q6x = 1;
+                un = std::min(un, 1000.0 * time_ms(s, reps, [&] { fast::matvec_prequantized(px[k], dx, dq, dy, T, s); k = (k + 1) % C; }));
+            }
+            q6x_old[T] += uo * launches; q6x_new[T] += un * launches;
+            printf("Q6X %-4s %-44s %6lld %6lld x%-3d T=%d  q6r3 %8.2f us %6.1f GB/s  q6x %8.2f us %6.1f GB/s  gain %+5.1f%%  bits %lld\n", tag,
+                   name.c_str(), (long long) n_in, (long long) n_out, launches, T, uo, bytes / (uo * 1e-6) / 1e9, un,
+                   bytes / (un * 1e-6) / 1e9, 100.0 * (uo / un - 1.0), nb);
+            fflush(stdout);
+        }
+        fast::mv_tune = saved;
+        for (auto & w : px) cudaFree(w.data);
+        cudaFree(dx); cudaFree(dy); cudaFree(dq);
+    };
     std::vector<std::string> sweep_lines;
     float quant_us_5120 = 0;
     for (auto & key : order) {
@@ -365,6 +586,8 @@ int main(int argc, char ** argv) {
             }
             pw[c] = fast::pack_weight(G.type, d_pack[c], n_in, n_out, s, st);
         }
+        if (q6x_ab && pw[0].layout == fast::LAYOUT_Q6R3) q6x_ab_run("one", G.e.cls, pw, n_in, n_out, bytes, single_count[key]);
+        if (q6x_only) { cudaFree(d_raw); for (void * p : d_pack) cudaFree(p); continue; }
         CK(cudaMalloc(&d_w, (size_t) n_in * n_out * 4));
         CK(cudaMalloc(&d_x, (size_t) 8 * n_in * 4)); CK(cudaMalloc(&d_ref, (size_t) 8 * n_out * 4)); CK(cudaMalloc(&d_y, (size_t) 8 * n_out * 4));
         CK(cudaMalloc(&d_scr, fast::matvec_scratch_bytes(n_in, 8)));
@@ -511,12 +734,14 @@ int main(int argc, char ** argv) {
                 const int ng = (int) (n_in / 32);
                 struct cfg { int kind, geo, kpg; };   // kind 0: wrcp / q8_wrt, 1: wrm / q8_wrm
                 std::vector<cfg> cfgs = {{0, 0, 0}, {1, 0, 0}};
-                if (wrl) {
+                if (cdef) {
+                } else if (wrl) {
                     for (int g2 : {1, 2, 3, 4, 6, 9, 10, 21, 22, 23, 24, 25, 26, 27}) cfgs.push_back({1, g2, 0});
                     if (n_out <= 4096) for (int g2 : {11, 12, 13}) cfgs.push_back({1, g2, 0});
                     if (n_in > 5120) for (int k = 96; k < ng; k += 32) cfgs.push_back({1, 1, k});
                 } else {
                     for (int g2 = 31; g2 <= 47; ++g2) cfgs.push_back({1, g2, 0});
+                    for (int g2 = 51; g2 <= 54; ++g2) cfgs.push_back({1, g2, 0});   // staged q8_wrs
                 }
                 auto cname = [&](const cfg & c) -> const char * {
                     if (c.kind == 0) return wrl ? "wrcp" : "q8_wrt";
@@ -525,7 +750,10 @@ int main(int argc, char ** argv) {
                 };
                 auto apply = [&](const cfg & c) {
                     if (wrl) { fast::mv_tune.wrm = c.kind; fast::mv_tune.wrm_geo = c.geo; fast::mv_tune.wrm_kpg = c.kpg; }
-                    else fast::mv_tune.q8_geo = c.kind == 0 ? -1 : c.geo;
+                    else {   // an explicit q8_wrm geometry runs as itself (q8_wrs off); the default keeps the default q8_wrs
+                        fast::mv_tune.q8_geo = c.kind == 0 ? -1 : c.geo;
+                        fast::mv_tune.q8_wrs = c.geo == 0 ? saved.q8_wrs : 0;
+                    }
                 };
                 std::vector<float> y1((size_t) tmax * n_out);   // T = 1 per column (reference bits)
                 for (int j = 0; j < tmax; ++j) {
@@ -660,6 +888,8 @@ int main(int argc, char ** argv) {
             CK(cudaMemcpy(d_pack[c], d_raw, bytes, cudaMemcpyDeviceToDevice));
             pw[c] = fast::pack_weight(CG.type, d_pack[c], n_in, n_out, s);
         }
+        if (q6x_ab && pw[0].layout == fast::LAYOUT_Q6R3) q6x_ab_run("cat", key, pw, n_in, n_out, bytes, CG.count);
+        if (q6x_only) { cudaFree(d_raw); for (void * p : d_pack) cudaFree(p); continue; }
         CK(cudaMalloc(&d_w, (size_t) n_in * n_out * 4));
         CK(cudaMalloc(&d_x, (size_t) n_in * 4)); CK(cudaMalloc(&d_ref, (size_t) n_out * 4)); CK(cudaMalloc(&d_y, (size_t) n_out * 4));
         CK(cudaMalloc(&d_q, fast::matvec_scratch_bytes(n_in, 1)));
@@ -804,6 +1034,10 @@ int main(int argc, char ** argv) {
                (fused_us + singles) / 1000.0, fused_us / 1000.0, singles / 1000.0, missing ? " (some weights skipped)" : "");
     }
 
+    if (q6x_ab)
+        for (int T = 1; T <= tmax; ++T)
+            printf("Q6X TOTAL T=%d (Q6_K GEMVs per step as launched: singles + concatenated sets): q6r3 %.3f ms  q6x %.3f ms  gain %+5.2f%%\n",
+                   T, q6x_old[T] / 1000.0, q6x_new[T] / 1000.0, 100.0 * (q6x_old[T] / q6x_new[T] - 1.0));
     printf("TOTAL per token (rank %d): weights %.1f MB\n", r, tot_bytes / 1e6);
     for (int T = 1; T <= tmax; ++T)
         printf("TOTAL T=%d: %.3f ms per step, %.1f GB/s average (matvec incl. activation quantize)\n", T, tot_us[T] / 1000.0, tot_bytes / (tot_us[T] * 1e-6) / 1e9);

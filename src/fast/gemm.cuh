@@ -94,14 +94,16 @@ struct fold_seg {
 //  out16 (fork GGML_CUDA_GEMM_FOLD=2): each output is rounded to f16 and stored as half into seg.y16;
 //    finite values that would round to +-inf (|v| >= 65520) are saturated to +-65504 and counted in *sat (device int,
 //    may be null; one count per group of 4 consecutive rows of a token with any saturated value).
-//  sass (fork GGML_CUDA_GEMM_FOLD_SASS): T > 64 launches with f32 outputs run a register-bank-fixed
-//    sm_60 cubin of the same kernel (src/fast/gemm_sass_fold8.h, tools/sass/fold_bankfix.py) on cc 6.0 devices
-//    (elsewhere, or if the cubin does not load, the compiled kernel). Same bits.
+//  sass (fork GGML_CUDA_GEMM_FOLD_SASS): T > 64 launches run a register-bank-fixed sm_60 cubin of the
+//    same kernel (f32 outputs: src/fast/gemm_sass_fold8.h; out16: src/fast/gemm_sass_fold8o16.h, unless
+//    P100E_PF_SASS16=0; both from tools/sass/fold_bankfix.py) on cc 6.0 devices (elsewhere, or if the cubin does not
+//    load, the compiled kernel). Same bits.
 struct fold_opts {
     int raster = 0;
     bool out16 = false;
     int * sat = nullptr;
     bool q4k = false;         // P100E_PF_FUSEDQ: every seg.w is q4kr packed rows (cast to const half *), dequantized in the GEMM's loads (same bits)
+    bool q4r = false;         // P100E_PF_FUSEDQ4R: every seg.w is q4r (Q4_0) packed rows, K % 128 == 0, dequantized in the loads (same bits as q4r_direct_k + fold)
     int sass = 0;             // 0 off, 1 = bank-fix variant 0 (accumulators + free registers), 2 = variant 1 (wide), 3 = unpatched cubin (debug)
 };
 void fold_gemm(const fold_seg * segs, int nseg, const half * x16, int64_t ldx, const float * cs, int T, int K,

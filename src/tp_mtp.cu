@@ -1,4 +1,5 @@
 #include "tp_mtp.h"
+#include "vram_guard.h"
 #include "kernels.cuh"
 #include "fast/fused.cuh"
 
@@ -132,6 +133,21 @@ tp_mtp::tp_mtp(tp_model & m) : m_(m) {
         CK(cudaMemset(conf_d_[r], 0, (size_t) (1 + tp_model::MAX_ROWS) * (CONF_MAXB + 1) * sizeof(dconf)));
         CK(cudaDeviceSynchronize());   // legacy-stream memsets must land before work on the non-blocking stream
     }
+    // carry pool (VRAM lock): every sequence id that ever has a carry (open sequences, cache entries incl. offloaded ones)
+    // takes one [E] buffer per h rank; allocated here in one block instead of a cudaMalloc per new sequence
+    {
+        const int n = getenv("P100E_MTP_CARRY_POOL") ? std::max(0, atoi(getenv("P100E_MTP_CARRY_POOL"))) : 256;
+        const size_t R = m_.rk_.size();
+        carry_free_.assign(R, {});
+        carry_extra_.assign(R, {});
+        carry_blk_.assign(R, nullptr);
+        for (size_t r = 0; r < R && n > 0; ++r) {
+            if (!h_rank((int) r)) continue;
+            CK(cudaSetDevice(m_.rk_[r].dev));
+            CK(cudaMalloc(&carry_blk_[r], (size_t) n * m_.E_ * 4));
+            for (int i = n - 1; i >= 0; --i) carry_free_[r].push_back(carry_blk_[r] + (size_t) i * m_.E_);
+        }
+    }
     // pinned results: [r] single run, [R + R i + r] row i of run_multi
     CK(cudaMallocHost(&conf_h_, m_.rk_.size() * (size_t) (1 + tp_model::MAX_ROWS) * sizeof(dconf)));
     if (const char * e = getenv("P100E_DRAFT_FUSE")) fuse_ = atoi(e) != 0;
@@ -149,8 +165,12 @@ tp_mtp::tp_mtp(tp_model & m) : m_(m) {
 
 tp_mtp::~tp_mtp() {
     drop_graphs();
-    for (auto & [id, v] : carry_)
-        for (size_t r = 0; r < v.size(); ++r) if (v[r]) { cudaSetDevice(m_.rk_[r].dev); cudaFree(v[r]); }
+    carry_.clear();   // their buffers belong to carry_blk_ / carry_extra_
+    for (size_t r = 0; r < carry_blk_.size(); ++r) {
+        cudaSetDevice(m_.rk_[r].dev);
+        if (carry_blk_[r]) cudaFree(carry_blk_[r]);
+        for (float * p : carry_extra_[r]) cudaFree(p);
+    }
     for (size_t r = 0; r < hin_.size(); ++r) {
         cudaSetDevice(m_.rk_[r].dev);
         cudaFree(hin_[r]);
@@ -254,7 +274,7 @@ void tp_mtp::set_draft_vocab(const std::vector<int32_t> & ranked, int n) {
 
 void tp_mtp::h_from_main(int dst0, int src0, int n) {
     const size_t E = m_.E_;
-    if (dst0 < 0 || n < 0 || dst0 + n > m_.max_batch_ || src0 + n > m_.max_batch_)
+    if (dst0 < 0 || n < 0 || src0 < 0 || dst0 + n > m_.max_batch_ || src0 + n > m_.cap_rows_)
         throw std::runtime_error("mtp: hidden rows out of range (P100E_MTP_KV_ONLY=0 with a prompt longer than max_batch - 1?)");
     // eh_proj is row-parallel: only the h ranks (columns of the hidden half of its input; R = 2: rank 1) read h. hn is
     // replicated
@@ -280,6 +300,31 @@ void tp_mtp::h_zero(int row) {
 // copies on the h ranks' streams (R = 2: rank 1), ordered with the runs; every h rank keeps the same row
 void tp_mtp::carry_save(int seq) { carry_save_row(seq, 0); }
 
+void tp_mtp::scrub() {
+    std::vector<int> ids;
+    for (const auto & kv : carry_) ids.push_back(kv.first);
+    for (int id : ids) carry_drop(id);
+    for (size_t r = 0; r < hin_.size(); ++r) {
+        CK(cudaSetDevice(m_.rk_[r].dev));
+        CK(cudaMemset(hin_[r], 0, (size_t) m_.max_batch_ * m_.E_ * 4));
+        CK(cudaMemset(hout_[r], 0, (size_t) m_.E_ * 4));
+        CK(cudaMemset(hmul_[r], 0, (size_t) tp_model::MAX_ROWS * m_.E_ * 4));
+        if (conf_d_[r]) CK(cudaMemset(conf_d_[r], 0, (size_t) (1 + tp_model::MAX_ROWS) * (CONF_MAXB + 1) * sizeof(dconf)));
+        CK(cudaDeviceSynchronize());
+    }
+    last_p_ = 1.0f;
+    last_margin_ = 0.0f;
+}
+
+// a carry buffer of rank r (current device = rank r's): the free list, else a single guarded allocation
+float * tp_mtp::carry_get(int r) {
+    if (!carry_free_[r].empty()) { float * p = carry_free_[r].back(); carry_free_[r].pop_back(); return p; }
+    float * p = nullptr;
+    CK(vram::dev_malloc(&p, (size_t) m_.E_ * 4, "MTP carry vector (pool empty)"));
+    carry_extra_[r].push_back(p);
+    return p;
+}
+
 void tp_mtp::carry_save_row(int seq, int row) {
     const size_t E = m_.E_;
     if (row < 0 || row >= m_.max_batch_) throw std::runtime_error("mtp: carry row out of range");
@@ -289,7 +334,7 @@ void tp_mtp::carry_save_row(int seq, int row) {
         if (!h_rank(r)) continue;
         auto & S = m_.rk_[r];
         CK(cudaSetDevice(S.dev));
-        if (!c[r]) CK(cudaMalloc(&c[r], E * 4));
+        if (!c[r]) c[r] = carry_get(r);
         CK(cudaMemcpyAsync(c[r], hin_[r] + (size_t) row * E, E * 4, cudaMemcpyDeviceToDevice, S.s));
     }
 }
@@ -327,7 +372,7 @@ void tp_mtp::carry_from_host(int seq, const float * src) {
         if (!h_rank(r)) continue;
         auto & S = m_.rk_[r];
         CK(cudaSetDevice(S.dev));
-        if (!c[r]) CK(cudaMalloc(&c[r], E * 4));
+        if (!c[r]) c[r] = carry_get(r);
         CK(cudaMemcpyAsync(c[r], src, E * 4, cudaMemcpyHostToDevice, S.s));
         CK(cudaStreamSynchronize(S.s));
     }
@@ -341,7 +386,7 @@ void tp_mtp::carry_drop(int seq) {
         auto & S = m_.rk_[r];
         CK(cudaSetDevice(S.dev));
         CK(cudaStreamSynchronize(S.s));
-        if (r < (int) it->second.size() && it->second[r]) cudaFree(it->second[r]);
+        if (r < (int) it->second.size() && it->second[r]) carry_free_[r].push_back(it->second[r]);   // recycled
     }
     carry_.erase(it);
 }
@@ -352,7 +397,7 @@ const float * tp_mtp::eh_slice(int r, int T, bool fused) {
     const tp_range eh = m_.split_.rk[r].eh;           // this rank's columns of [enorm(e) | hnorm(h)]
     const int W = (int) eh.n;
     if (eh.b >= E || eh.e() <= E) {
-        // inside one half (R = 4: quarters, the old layout): that half normed into S.cur, its columns -> S.c
+        // inside one half (R = 4: quarters): that half normed into S.cur, its columns -> S.c
         const bool hr = h_rank(r);
         const size_t c0 = (size_t) (hr ? eh.b - E : eh.b);   // first column inside its half
         m_.norm(hr ? hin_[r] : S.x, S.f[bn(il, hr ? "nextn.hnorm.weight" : "nextn.enorm.weight")], S.cur, T, E, S.s);
@@ -505,7 +550,9 @@ std::vector<int32_t> tp_mtp::run_multi(const std::vector<tp_model::seq_rows> & b
     if (mr) m_.upload_rpos(T);
     m_.embed(toks);
     mgraph * D = nullptr;
-    if (graph_ && !graph_failed_) for (auto & g : mgraphs_) if (g.T == T && g.nseq == nseq && g.G.mr == mr && g.G.sig == m_.sig_fuse_ && g.G.q8f == m_.q8_fork_) D = &g;
+    const std::array<int, 7> bkey = {1, T, nseq, -1, (int) mr, (int) m_.sig_fuse_, (int) m_.q8_fork_};
+    const bool can_capt = graph_ && !graph_is_bad(bkey);
+    if (graph_) for (auto & g : mgraphs_) if (g.T == T && g.nseq == nseq && g.G.mr == mr && g.G.sig == m_.sig_fuse_ && g.G.q8f == m_.q8_fork_) D = &g;
     if (D) m_.launch_graph(D->G);
     else body_multi(T, nseq);
     for (int r = 0; r < R; ++r) { CK(cudaSetDevice(m_.rk_[r].dev)); CK(cudaStreamSynchronize(m_.rk_[r].s)); }
@@ -515,7 +562,7 @@ std::vector<int32_t> tp_mtp::run_multi(const std::vector<tp_model::seq_rows> & b
         float margin = 0.0f;
         picks[i] = collect_at((const dconf *) conf_h_ + R + R * i, mp_[i], margin);
     }
-    if (!D && graph_ && !graph_failed_) {   // this eager run was the warm-up: capture (records only)
+    if (!D && can_capt) {   // this eager run was the warm-up: capture (records only)
         mgraph G;
         G.T = T; G.nseq = nseq; G.G.mr = mr;
         std::string err;
@@ -524,8 +571,8 @@ std::vector<int32_t> tp_mtp::run_multi(const std::vector<tp_model::seq_rows> & b
             ++n_capt_;
             if (!getenv("P100E_GRAPH_QUIET")) printf("CUDA graph draft T=%d (%d sequences): %zu nodes\n", T, nseq, G.G.nodes);
         } else {
-            fprintf(stderr, "CUDA graph (draft T=%d, %d sequences): %s, eager draft runs from now on\n", T, nseq, err.c_str());
-            graph_failed_ = true;
+            fprintf(stderr, "CUDA graph (draft T=%d, %d sequences): %s, this key stays eager, other draft graphs keep running\n", T, nseq, err.c_str());
+            graph_bad_.push_back(bkey);
         }
     }
     return picks;
@@ -589,17 +636,17 @@ void tp_mtp::eh_in(int T) {
     m_.allreduce_add(T);   // x = eh_proj(concat(enorm(e), hnorm(h)))
 }
 
-void tp_mtp::catchup_kv(const std::vector<int32_t> & tokens, int p0) {
+void tp_mtp::catchup_kv(const std::vector<int32_t> & tokens, int p0, int h_row0) {
     const int T = (int) tokens.size();
     if (T < 1 || T > m_.max_batch_) throw std::runtime_error("mtp: catch-up batch size out of range");
     if (p0 + T > m_.n_ctx_) throw std::runtime_error("mtp: context full");
     m_.reserve_positions(p0 + T);   // the nextn block's KV rows live in the active sequence's pages
-    if (T > 1) h_from_main(1, 0, T - 1);   // h rows 1..T-1 = h_{p0}..h_{p0+T-2}; row 0 = the carry
+    if (T > 1) h_from_main(1, h_row0, T - 1);   // h rows 1..T-1 = h_{p0}..h_{p0+T-2}; row 0 = the carry
     m_.set_pos(p0, T);
     m_.embed(tokens);
     eh_in(T);
     m_.layer(m_.L_, p0, T, false, true);   // K / V rows only (the same ops as the full per-op block)
-    h_from_main(0, T - 1, 1);              // carry = h_{p0+T-1} (after the rows above consumed row 0: same stream)
+    h_from_main(0, h_row0 + T - 1, 1);     // carry = h_{p0+T-1} (after the rows above consumed row 0: same stream)
     for (auto & S : m_.rk_) { CK(cudaSetDevice(S.dev)); CK(cudaStreamSynchronize(S.s)); }
 }
 
@@ -630,11 +677,13 @@ int32_t tp_mtp::run(const std::vector<int32_t> & tokens, int p0, hsrc src) {
     m_.set_pos(p0, T);
     m_.embed(tokens);   // S.x = embed(tokens) (rank 0's is read)
     const bool from_main = src == H_MAIN;
-    if (fuse_ && T <= 4) {
+    if (fuse_ && T <= tp_model::MAX_ROWS) {   // catch-up after a verify of up to 8 rows
         check_epoch();
         dgraph * D = nullptr;
         const int slot = m_.sq().slot;
-        if (graph_ && !graph_failed_)
+        const std::array<int, 7> bkey = {0, T, (int) from_main, slot, (int) m_.mrope_now(), (int) m_.sig_fuse_, (int) m_.q8_fork_};
+        const bool can_capt = graph_ && !graph_is_bad(bkey);
+        if (graph_)
             for (auto & g : graphs_) if (g.T == T && g.from_main == from_main && g.slot == slot && g.G.mr == m_.mrope_now() && g.G.sig == m_.sig_fuse_ && g.G.q8f == m_.q8_fork_) D = &g;
         if (D) {
             m_.launch_graph(D->G);
@@ -643,7 +692,7 @@ int32_t tp_mtp::run(const std::vector<int32_t> & tokens, int p0, hsrc src) {
         }
         for (int r = 0; r < R; ++r) { CK(cudaSetDevice(m_.rk_[r].dev)); CK(cudaStreamSynchronize(m_.rk_[r].s)); }
         const int32_t tok = collect();
-        if (!D && graph_ && !graph_failed_) {   // this eager run was the warm-up: capture (records only)
+        if (!D && can_capt) {   // this eager run was the warm-up: capture (records only)
             dgraph G;
             G.T = T; G.from_main = from_main; G.slot = slot; G.G.mr = m_.mrope_now();   // M-RoPE attn_prep baked in (images)
             std::string err;
@@ -653,8 +702,8 @@ int32_t tp_mtp::run(const std::vector<int32_t> & tokens, int p0, hsrc src) {
                 if (!getenv("P100E_GRAPH_QUIET"))
                     printf("CUDA graph draft T=%d%s: %zu nodes\n", T, from_main ? " (h from main)" : "", G.G.nodes);
             } else {
-                fprintf(stderr, "CUDA graph (draft T=%d): %s, eager draft runs from now on\n", T, err.c_str());
-                graph_failed_ = true;
+                fprintf(stderr, "CUDA graph (draft T=%d): %s, this key stays eager, other draft graphs keep running\n", T, err.c_str());
+                graph_bad_.push_back(bkey);
             }
         }
         return tok;
@@ -717,17 +766,16 @@ static std::vector<int32_t> generate_mtp_impl(tp_model & m, tp_mtp & d, const st
         // the main model's ubatch chunks (forward_n's split: the same numerics as a plain forward of the prompt), each
         // followed by the draft head's KV-only rows of its entries (h from the chunk's hn rows + the carry)
         d.h_zero(0);
-        int c0 = 0;
-        for (int c : m.ubatch_chunks(P, 1)) {
-            const std::vector<int32_t> ch(prompt.begin() + c0, prompt.begin() + c0 + c);
-            auto a = clk::now();
-            L = m.forward_n(ch, 1);
-            st.t_prompt += std::chrono::duration<double>(clk::now() - a).count();
-            a = clk::now();
-            d.catchup_kv(ch, c0);
-            st.t_catchup += std::chrono::duration<double>(clk::now() - a).count();
-            c0 += c;
-        }
+        // (P100E_PF_GEMM_ROWS: several chunks per main forward, each chunk's catch-up from its rows of that forward)
+        const auto a = clk::now();
+        double tc = 0;
+        L = m.forward_subs(prompt, m.ubatch_chunks(P, 1), 1, [&](int p0, int h0, const std::vector<int32_t> & ch) {
+            const auto b = clk::now();
+            d.catchup_kv(ch, p0, h0);
+            tc += std::chrono::duration<double>(clk::now() - b).count();
+        });
+        st.t_prompt += std::chrono::duration<double>(clk::now() - a).count() - tc;
+        st.t_catchup += tc;
     } else {
         const auto a = clk::now();
         L = m.forward_n(prompt, 1);

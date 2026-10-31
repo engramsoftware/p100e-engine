@@ -1,7 +1,9 @@
 #include "tp_model.h"
+#include "vram_guard.h"
 #include "kernels.cuh"
 #include "fast/ssm.cuh"
 #include "fast/fused.cuh"
+#include <mutex>
 #include "fast/gemm.cuh"
 #include "fast/attn_fold.cuh"
 #include "fast/attn_dec2.cuh"
@@ -151,6 +153,12 @@ void tp_model::init(const std::string & path, const std::vector<int> & devices, 
     (void) path;
     // the batched decode step (forward_batch_ids, tp_mtp::run_multi) stages up to MAX_ROWS rows in buffers of max_batch rows
     n_ctx_ = o.n_ctx; max_batch_ = std::max(o.max_batch, (int) MAX_ROWS); kv_type_ = o.kv_type;
+    // P100E_PF_GEMM_ROWS / P100E_PF_GEMM_CAP (big-batch prefill, forward_subs): the activation buffers hold this many
+    // rows (one process only: the net / pipe modes keep max_batch rows and never group)
+    cap_rows_ = max_batch_;
+    if (o.net_nodes.empty())
+        for (const char * n : {"P100E_PF_GEMM_ROWS", "P100E_PF_GEMM_CAP"})
+            if (const char * e = getenv(n); e && *e) cap_rows_ = std::max(cap_rows_, std::min(atoi(e), 1 << 16));
     const bool load_mtp = o.load_mtp;
     max_slots_ = std::max(1, o.max_seqs);
     if (const char * e = getenv("P100E_PAGED")) paged_ = atoi(e) != 0;
@@ -235,14 +243,14 @@ void tp_model::init(const std::string & path, const std::vector<int> & devices, 
                                  std::to_string(fast::P2P_MAX_RANKS) + " supported");
     R_ = R; r0_ = 0;
     node_r0_.assign(1, 0); node_nr_.assign(1, R);
-    lb_ = 0; le_ = L_;   // every decoder layer (pipe mode: pipe_init narrows it to this node's)
+    lb_ = o.tail_only ? L_ - 2 : o.first_layer; le_ = L_;   // every decoder layer (pipe mode: pipe_init narrows it to this node's)
     if (o.pipe_layers != 0 && o.net_nodes.empty())
         throw std::runtime_error("the hybrid pipeline (--pipe-layers / --pipe-split) needs --net-nodes (two nodes)");
     if (!o.net_nodes.empty() && o.pipe_layers != 0) pipe_init(devices, o);   // the split stays local
     else if (!o.net_nodes.empty()) net_init(devices, o);   // connect, agree, R_ / r0_ from every node's rank count
     {
         // ---- the tensor-parallel split (src/tp_split.h): every rank's ranges of the split dimensions.
-        // Equal weights + a dimension that divides by R: dim / R each (the old layout, R = 1 / 2 / 4 on the 27B);
+        // Equal weights + a dimension that divides by R: dim / R each (R = 1 / 2 / 4 on the 27B);
         // otherwise whole units apportioned by weight. The units keep every column split block aligned in the file's
         // quant types: ssm_out columns per k head are (HV/HK) runs of DV, so a q4_K / q6_K ssm_out (256-column
         // blocks, DV 128) moves k heads in pairs (and the beta / alpha rows make it fours, below); ffn_down columns
@@ -315,7 +323,7 @@ void tp_model::init(const std::string & path, const std::vector<int> & devices, 
     for (int r = 0; r < R; ++r) {
         rank_state & S = rk_[r];
         S.dev = devices[r];
-        // this rank's shares (every buffer, slice and launch below uses them; equal split = the old dim / R)
+        // this rank's shares (every buffer, slice and launch below uses them; equal split = dim / R)
         const tp_rank_dims & D = split_.rk[r0_ + r];   // its global rank's ranges (one process: r0_ = 0)
         S.Hl = (int) D.q.n; S.HKVl = (int) D.kv.n; S.HKl = (int) D.kh.n; S.HVl = S.HKl * (HK_ > 0 ? HV_ / HK_ : 0);
         S.Cl = 2 * S.HKl * DK_ + S.HVl * DV_;
@@ -348,8 +356,8 @@ void tp_model::init(const std::string & path, const std::vector<int> & devices, 
         CB(cublasSetStream(S.cb, S.s));
         CB(cublasSetMathMode(S.cb, CUBLAS_PEDANTIC_MATH));
         CK(cudaMalloc(&S.w_scratch, scratch_elems_ * 4));
-        const size_t wide = (size_t) max_batch_ * std::max({FFl, 2 * Hl * HD_, Cl, E_});
-        const size_t emb = (size_t) max_batch_ * E_;
+        const size_t wide = (size_t) cap_rows_ * std::max({FFl, 2 * Hl * HD_, Cl, E_});
+        const size_t emb = (size_t) cap_rows_ * E_;
         CK(cudaMalloc(&S.x, emb * 4)); CK(cudaMalloc(&S.cur, emb * 4));
         // peer: double buffer x one slot per sender (R - 1; one for R <= 2; net mode: every node's ranks, R_ - 1)
         CK(cudaMalloc(&S.part, emb * 4)); CK(cudaMalloc(&S.peer, emb * 4 * 2 * std::max(1, R_ - 1)));
@@ -358,13 +366,13 @@ void tp_model::init(const std::string & path, const std::vector<int> & devices, 
         for (float * p : {S.a, S.b, S.c, S.d, S.e, S.g}) CK(cudaMemset(p, 0, wide * 4));
         for (float * p : {S.x, S.cur, S.part}) CK(cudaMemset(p, 0, emb * 4));
         // step descriptor: per-row page-table offsets, per-sequence delta-net rows, positions (S.pos)
-        CK(cudaMalloc(&S.desc, (size_t) (DESC_POS + std::max(max_batch_, MAX_ROWS)) * 4));
-        CK(cudaMemset(S.desc, 0, (size_t) (DESC_POS + std::max(max_batch_, MAX_ROWS)) * 4));
+        CK(cudaMalloc(&S.desc, (size_t) (DESC_POS + std::max(cap_rows_, MAX_ROWS)) * 4));
+        CK(cudaMemset(S.desc, 0, (size_t) (DESC_POS + std::max(cap_rows_, MAX_ROWS)) * 4));
         S.rtab = S.desc + DESC_RT; S.gseq = S.desc + DESC_GS; S.pos = S.desc + DESC_POS;
         CK(cudaMalloc(&S.ptab, (size_t) max_slots_ * max_pages_ * 4));
         CK(cudaMemset(S.ptab, 0, (size_t) max_slots_ * max_pages_ * 4));
-        CK(cudaMalloc(&S.rpos, (size_t) 3 * max_batch_ * 4));
-        CK(cudaMemset(S.rpos, 0, (size_t) 3 * max_batch_ * 4));
+        CK(cudaMalloc(&S.rpos, (size_t) 3 * cap_rows_ * 4));
+        CK(cudaMemset(S.rpos, 0, (size_t) 3 * cap_rows_ * 4));
         // P100E_GDN_FUSE single-writer counters (self-resetting), one per local k head (gdn_layer's fuse_cnt contract)
         CK(cudaMalloc(&S.gdn_cnt, (size_t) std::max(1, HKl) * sizeof(unsigned int)));
         CK(cudaMemset(S.gdn_cnt, 0, (size_t) std::max(1, HKl) * sizeof(unsigned int)));
@@ -471,7 +479,7 @@ void tp_model::init(const std::string & path, const std::vector<int> & devices, 
 
         // ---- state ----
         // attention KV: paged (default) = views into the pool allocated by alloc_pool (one page = every KV layer's K and
-        // V for 2^psh positions); P100E_PAGED=0 = one contiguous [n_ctx] cache per layer (the pre-'sessions' layout).
+        // V for 2^psh positions); P100E_PAGED=0 = one contiguous [n_ctx] cache per layer (the single-sequence layout).
         // delta-net states: one slot per resident sequence in two pools ([slot][gdn layer][...]).
         kvl_of_.assign(L_ + 1, -1); gdn_of_.assign(L_, -1);
         n_kvl_ = 0; n_gdn_ = 0;
@@ -652,17 +660,35 @@ void tp_model::init(const std::string & path, const std::vector<int> & devices, 
         }
     }
     CK(cudaMallocHost(&logits_h_, (size_t) 8 * VOCAB_ * 4));   // up to 8 logit rows (forward_n)
-    CK(cudaMallocHost(&desc_h_, (size_t) (DESC_POS + std::max(max_batch_, MAX_ROWS)) * 4));
-    memset(desc_h_, 0, (size_t) (DESC_POS + std::max(max_batch_, MAX_ROWS)) * 4);
+    CK(cudaMallocHost(&desc_h_, (size_t) (DESC_POS + std::max(cap_rows_, MAX_ROWS)) * 4));
+    memset(desc_h_, 0, (size_t) (DESC_POS + std::max(cap_rows_, MAX_ROWS)) * 4);
     pos_h_ = desc_h_ + DESC_POS;
     CK(cudaMallocHost(&ptab_h_, (size_t) max_slots_ * max_pages_ * 4));
     memset(ptab_h_, 0, (size_t) max_slots_ * max_pages_ * 4);
     free_slots_.clear();
     for (int s = max_slots_ - 1; s >= 0; --s) free_slots_.push_back(s);
-    CK(cudaMallocHost(&rpos_h_, (size_t) 3 * max_batch_ * 4));
+    CK(cudaMallocHost(&rpos_h_, (size_t) 3 * cap_rows_ * 4));
     CK(cudaMallocHost(&amax_h_, (size_t) R * 8 * sizeof(amax_pair)));
     // graphs need every launch of the body to be capturable: the P2P allreduce (kernels only), or no allreduce
-    if (!(use_fast_ && fuse_ && plan_ok_ && (p2p_ar_ || R == 1))) graph_maxt_ = 0;
+    // P100E_GRAPH_EVENT=1: also capture the event-path allreduce (cudaMemcpyPeerAsync + cross-GPU event waits), for
+    // pairs without peer access (P100 + 3070 on Windows)
+    static const bool graph_event = getenv("P100E_GRAPH_EVENT") && atoi(getenv("P100E_GRAPH_EVENT")) != 0;
+    if (!(use_fast_ && fuse_ && plan_ok_ && (p2p_ar_ || R == 1 || graph_event))) graph_maxt_ = 0;
+    // cudaMemcpyPeerAsync between GPUs without peer access cannot be captured: stage through pinned host memory
+    if (graph_event && !p2p_ar_ && R > 1 && !net_)
+        CK(cudaHostAlloc((void **) &ar_stage_, (size_t) 2 * R * peer_stride_ * 4, cudaHostAllocPortable));
+    if (const char * e = getenv("P100E_TRACE_LAYERS")) {
+        if (*e && (net_ || pnet_)) {
+            fprintf(stderr, "P100E_TRACE_LAYERS: ignored over the network (--net-nodes, --pipe-layers)\n");
+        } else if (*e) {
+            trc_on_ = true;
+            graph_maxt_ = 0;   // a captured graph has no host step to read the vectors at: eager steps, the same kernels
+            CK(cudaMallocHost(&trc_h_, (size_t) R * (2 * L_ + 2) * E_ * 4));
+            trc_seen_.assign((size_t) 2 * L_ + 2, 0);
+            fprintf(stderr, "layer trace on: %s, %.1f MiB per forward, CUDA graphs off\n", e,
+                    (double) (2 * L_ + 2) * E_ * 4 / 1048576.0);
+        }
+    }
     if (net_) {
         graph_maxt_ = 0;   // the allreduce is host code (sync, TCP): nothing to capture
         // pinned staging of the network allreduce / prefill exchange: one [max_batch][E] f32 slot per rank
@@ -740,6 +766,7 @@ tp_model::~tp_model() {
     drop_graphs();
     if (ev_fork_) { cudaSetDevice(rk_[0].dev); cudaEventDestroy(ev_fork_); }
     if (logits_h_) cudaFreeHost(logits_h_);
+    if (trc_h_) cudaFreeHost(trc_h_);
     if (desc_h_) cudaFreeHost(desc_h_);
     if (ptab_h_) cudaFreeHost(ptab_h_);
     for (auto & q : seqs_) for (char * h : q.host) if (h) cudaFreeHost(h);
@@ -1147,9 +1174,29 @@ void tp_model::allreduce_send(int T) {
             CK(cudaEventRecord(rk_[r].ev_part, rk_[r].s));
         }
     }
+    if (ar_stage_) {
+        // ev_part = my partial is in host slot [b][r]. Reuse of slot [b][o] (allreduce n+2) is safe: rank o's D2H then
+        // follows its wait on my ev_part of n+1, which my stream records after my H2D reads of allreduce n.
+        for (int r = 0; r < R; ++r) {
+            CK(cudaSetDevice(rk_[r].dev));
+            CK(cudaMemcpyAsync(ar_stage_ + ((size_t) b * R + r) * peer_stride_, rk_[r].part, bytes, cudaMemcpyDeviceToHost, rk_[r].s));
+            CK(cudaEventRecord(rk_[r].ev_part, rk_[r].s));
+        }
+        for (int r = 0; r < R; ++r) {
+            CK(cudaSetDevice(rk_[r].dev));
+            for (int o = 0; o < R; ++o) {
+                if (o == r) continue;
+                CK(cudaStreamWaitEvent(rk_[r].s, rk_[o].ev_part, 0));
+                const size_t slot = (size_t) b * (R - 1) + (o < r ? o : o - 1);
+                CK(cudaMemcpyAsync(rk_[r].peer + slot * peer_stride_, ar_stage_ + ((size_t) b * R + o) * peer_stride_, bytes,
+                                   cudaMemcpyHostToDevice, rk_[r].s));
+            }
+        }
+        return;
+    }
     for (int r = 0; r < R; ++r) {
         CK(cudaSetDevice(rk_[r].dev));
-        for (int o = 0; o < R; ++o) {   // R = 2: the one peer o = 1 - r, slot 0 (as before)
+        for (int o = 0; o < R; ++o) {   // R = 2: the one peer o = 1 - r, slot 0
             if (o == r) continue;
             if (ar_safe_) CK(cudaStreamWaitEvent(rk_[r].s, rk_[o].ev_part, 0));
             const size_t slot = (size_t) b * (R - 1) + (r < o ? r : r - 1);
@@ -1317,7 +1364,7 @@ void tp_model::ar_post(int T) {
 // result is independent of T (fast/matvec.cuh; attention fast/attn_dec2.cu at any depth): row t of a T-row call equals
 // the T = 1 call for that token (MTP verify relies on this).
 // keep_states (T > 1): the recurrent state after every token but the last is saved for rollback(): by default one
-// T-token gdn_prep + gdn_scan writing the snapshots from inside the kernels (P100E_GDN_BATCH=0: the old per-token
+// T-token gdn_prep + gdn_scan writing the snapshots from inside the kernels (P100E_GDN_BATCH=0: the per-token
 // loop of T = 1 calls + D2D snapshot copies + a separate quantize; both bit-identical to T = 1 decode).
 // one input-projection launch of the fused step: plain, or (T > 1, concatenated parts) per-part outputs
 static void mv_run(const mv_launch & m, const rank_state & S, int T, cudaStream_t st = nullptr) {
@@ -1337,7 +1384,7 @@ fast::gdn_multi tp_model::gdn_desc(int r, int il, int T, int nseq, bool snap) co
     const rank_state & S = rk_[r];
     const int g = gdn_of_[il];
     fast::gdn_multi m;
-    m.seqs = S.gseq; m.nseq = nseq; m.Ttot = T;
+    m.seqs = S.gseq; m.nseq = nseq; m.Ttot = T; m.nseq_dev = false;   // host nseq (grid z = nseq); the pointer / header fields stay default
     m.maxT = std::min(4, T - nseq + 1);   // the longest a sequence can be in this (T, nseq) shape: graphs stay valid
     m.conv_base = S.conv_pool + (size_t) g * S.csz; m.conv_slot = (size_t) n_gdn_ * S.csz;
     m.ssm_base = S.ssm_pool + (size_t) g * S.ssz; m.ssm_slot = (size_t) n_gdn_ * S.ssz;
@@ -1356,6 +1403,7 @@ void tp_model::fused_layer(int il, int T, bool keep_states, int nseq) {
             const size_t ssz = S.ssz, csz = S.csz;
             CK(cudaSetDevice(S.dev));
             norm_in(r, P.attn_norm, il > lb_, T);   // (the first layer of this process: S.x complete, nothing pending)
+            if (trc_armed_ && il > lb_ && il < L_) trace_vec(r, trc_ffn(il - 1), S.x + (size_t) (T - 1) * E_, S.s);
             // P100E_MERGE_INPROJ (step 6a): the two T = 1 in-projection launches of a mixed-type set (a16 weight + q8_0
             // weight, e.g. qkv|gate + beta|alpha) as one launch, same bits (fast::matvec_pair_t1)
             const auto & ins = T == 1 ? P.in_attn : P.in_attn_t;
@@ -1378,7 +1426,7 @@ void tp_model::fused_layer(int il, int T, bool keep_states, int nseq) {
                 const float * q = T == 1 ? P.q : S.a, * kk = T == 1 ? P.k : S.e, * v = T == 1 ? P.v : S.g;
                 // positions from S.pos on the device (cache rows pos[t]): no host n_past in the launches, so a captured
                 // graph replays for every position. One sequence: its page table directly (the graph is keyed by its
-                // slot), attention p0 = pos[0] (the pre-'sessions' launches); several sequences: per-row positions and
+                // slot), attention p0 = pos[0] (the single-sequence launches); several sequences: per-row positions and
                 // page tables (S.rtab), every row bitwise the T = 1 step of its sequence (fast/attn_dec2.cu;
                 // tests/fast_sessions_test.cu)
                 fast::kv_cache kv = nseq == 1 ? kv_seq(r, il) : kv_rows(r, il);
@@ -1436,16 +1484,95 @@ void tp_model::fused_layer(int il, int T, bool keep_states, int nseq) {
             const int FFl = S.FFl;
             CK(cudaSetDevice(S.dev));
             norm_in(r, P.post_norm, true, T);
-            for (const auto & m : T == 1 ? P.in_ffn : P.in_ffn_t) mv_run(m, S, T);
-            float * fg = T == 1 ? P.fg : S.a, * fu = T == 1 ? P.fu : S.b;
-            if (!fast::ew_quant(fast::EW_SILU_MUL, fg, fu, fg, S.aq, T, FFl, S.s)) {
-                k::silu_mul(fg, fu, (int64_t) T * FFl, S.s);
-                fast::matvec_quantize(fg, FFl, T, S.aq, S.s);
+            if (trc_armed_ && il < L_) trace_vec(r, trc_mix(il), S.x + (size_t) (T - 1) * E_, S.s);
+            // P100E_FFN_FUSE=1 (opt-in, default 0): fused gate|up -> SiLU*up -> a16 quant (bit-identical; -0.07 ms at T=1,
+            // +0.14..0.84 ms slower at T=2..4 on 2x P100 due to 36.5 MiB stride between gate/up rows + block barriers).
+            static const bool ffn_fuse = getenv("P100E_FFN_FUSE") && atoi(getenv("P100E_FFN_FUSE")) != 0;
+            const auto & fin = T == 1 ? P.in_ffn : P.in_ffn_t;
+            if (ffn_fuse && fin.size() == 1 && fin[0].pk.n_out == 2 * FFl && fast::matvec_uses_a16(P.down) &&
+                fast::matvec_ffn_gu_a16(fin[0].pk, S.aq, S.a, T, S.s)) {
+                fast::matvec_prequantized(P.down, S.b, S.a, part_out(r), T, S.s);
+            } else {
+                for (const auto & m : fin) mv_run(m, S, T);
+                float * fg = T == 1 ? P.fg : S.a, * fu = T == 1 ? P.fu : S.b;
+                if (!fast::ew_quant(fast::EW_SILU_MUL, fg, fu, fg, S.aq, T, FFl, S.s)) {
+                    k::silu_mul(fg, fu, (int64_t) T * FFl, S.s);
+                    fast::matvec_quantize(fg, FFl, T, S.aq, S.s);
+                }
+                fast::matvec_prequantized(P.down, fg, S.aq, part_out(r), T, S.s);
             }
-            fast::matvec_prequantized(P.down, fg, S.aq, part_out(r), T, S.s);
         }
         ar_post(T);
     }
+}
+
+// P100E_TRACE_LAYERS=<file>: where two models part ways. One record per forward (ubatch chunk), for its LAST row: the
+// residual x after every layer's mixer and FFN. x is the running hidden state between layers: complete and REPLICATED on
+// every rank (all ranks add every partial, rank 0's first), so rank 0's vector is the whole hidden vector and nothing
+// is gathered; the other ranks are compared with it bitwise (replica_diff in the record). Each vector is a D2H copy
+// queued in stream order right after the add that completes it (fused decode: the next norm_in folds the partials into
+// x), into pinned memory, so nothing else on the streams changes. Graphs are off because a graph has no host step to
+// read a vector at; the eager step runs the same kernels (P100E_GRAPH=0, neutral). tools/trace_layers_read.py reads it.
+// Little endian. File header, 64 bytes: "P100ELT1", then u32 version 1, n_layer L, n_embd E, n_vec = 2 L + 2,
+// full_attn_interval, n_ranks, x_replicated 1, dtype 0 (f32), then zeros.
+// Each record: 64 bytes (i64 forward, then 14 i32), then float[n_vec][E]:
+//   forward (count in this process), n_past (rows before this forward), T, row = T - 1, last_tok (input token of that
+//   row), next_id (greedy argmax of that row, not the sampler's choice; the server samples), path (0 per-op, 1 fused
+//   decode, 2 prefill pipeline), n_seen (vectors captured: n_vec, or a path missed one and it is zero), replica_diff
+//   (vectors where a rank differs from rank 0 in any bit), seq slot, then zeros
+// Vectors: [0] the input row (embedding), [2 il + 1] x after layer il's mixer (attention / delta net) allreduce,
+//   [2 il + 2] x after layer il (FFN allreduce, the layer output), [2 L + 1] output norm result (what the LM head reads).
+namespace {
+struct trace_file {
+    std::mutex m;
+    FILE * f = nullptr;
+    int64_t forward = 0;
+};
+trace_file g_trc;
+}
+
+void tp_model::trace_begin(int T, int n_past, int path) {
+    memset(trc_h_, 0, rk_.size() * (2 * (size_t) L_ + 2) * E_ * 4);
+    std::fill(trc_seen_.begin(), trc_seen_.end(), (char) 0);
+    trc_T_ = T; trc_past_ = n_past; trc_path_ = path;
+    trc_armed_ = true;
+}
+
+void tp_model::trace_vec(int r, int vec, const float * src, cudaStream_t st) {
+    CK(cudaSetDevice(rk_[r].dev));
+    CK(cudaMemcpyAsync(trc_h_ + ((size_t) r * (2 * L_ + 2) + vec) * E_, src, (size_t) E_ * 4, cudaMemcpyDeviceToHost, st));
+    if (r == 0) trc_seen_[vec] = 1;
+}
+
+int32_t tp_model::trc_argmax(size_t row) const {
+    const float * l = logits_h_ + row * VOCAB_;
+    return (int32_t) (std::max_element(l, l + VOCAB_) - l);
+}
+
+void tp_model::trace_end(int32_t last_tok, int32_t next_id) {
+    trc_armed_ = false;
+    const int nv = 2 * L_ + 2, R = (int) rk_.size();
+    const size_t vb = (size_t) E_ * 4;
+    int seen = 0, diff = 0;
+    for (char c : trc_seen_) seen += c != 0;
+    for (int v = 0; v < nv; ++v)
+        for (int r = 1; r < R; ++r)
+            if (memcmp(trc_h_ + (size_t) v * E_, trc_h_ + ((size_t) r * nv + v) * E_, vb)) { ++diff; break; }
+    std::lock_guard<std::mutex> lk(g_trc.m);
+    if (!g_trc.f) {
+        const char * path = getenv("P100E_TRACE_LAYERS");
+        g_trc.f = fopen(path, "wb");
+        if (!g_trc.f) throw std::runtime_error(std::string("P100E_TRACE_LAYERS: cannot write ") + path);
+        const uint32_t h[14] = {1, (uint32_t) L_, (uint32_t) E_, (uint32_t) nv, (uint32_t) full_attn_interval_, (uint32_t) R_, 1, 0};
+        fwrite("P100ELT1", 1, 8, g_trc.f);
+        fwrite(h, 4, 14, g_trc.f);
+    }
+    const int32_t b[14] = {trc_past_, trc_T_, trc_T_ - 1, last_tok, next_id, trc_path_, seen, diff, sq().slot};
+    const int64_t fw = g_trc.forward++;
+    fwrite(&fw, 8, 1, g_trc.f);
+    fwrite(b, 4, 14, g_trc.f);
+    fwrite(trc_h_, vb, nv, g_trc.f);
+    fflush(g_trc.f);   // a record is whole on disk when the forward returns
 }
 
 void tp_model::dbg_trace(const char * tag, int il, int T) {
@@ -1485,7 +1612,7 @@ void tp_model::set_pos(int p0, int T) {
     int32_t * g = desc_h_ + DESC_GS;
     g[0] = 0; g[1] = T; g[2] = slot; g[3] = 0;
     sq().snap0 = 0;
-    const int B = max_batch_;
+    const int B = cap_rows_;   // (the S.rpos / rpos_h_ row stride)
     bool mr = false;
     for (int i = 0; i < T; ++i) {
         if (mm_) {
@@ -1504,13 +1631,13 @@ void tp_model::set_pos(int p0, int T) {
 }
 
 bool tp_model::stage_rpos_text(int i, const seq_t & q, int p) {
-    const int B = max_batch_, rp = p - q.rope_delta;
+    const int B = cap_rows_, rp = p - q.rope_delta;
     rpos_h_[i] = rpos_h_[B + i] = rpos_h_[2 * B + i] = rp;
     return q.rope_delta != 0;
 }
 
 void tp_model::upload_rpos(int T) {
-    const int B = max_batch_;
+    const int B = cap_rows_;
     for (auto & S : rk_) {
         CK(cudaSetDevice(S.dev));
         for (int k = 0; k < 3; ++k)
@@ -1522,7 +1649,7 @@ fast::mrope_pos tp_model::mrope(int r) const {
     fast::mrope_pos m;
     if (!mrope_now()) return m;
     m.p = rk_[r].rpos;
-    m.stride = max_batch_;
+    m.stride = cap_rows_;
     m.s0 = msec_[0]; m.s1 = msec_[1]; m.s2 = msec_[2]; m.sect = msect_;
     return m;
 }
@@ -1657,7 +1784,7 @@ void tp_model::embed(const std::vector<int32_t> & tokens) {
         bool any_tok = false;
         for (int i = 0; i < T; ++i) any_tok = any_tok || !mm_[i].embd;
         if (any_tok) {
-            if (!emb_h_) CK(cudaMallocHost(&emb_h_, (size_t) max_batch_ * erow));
+            if (!emb_h_) CK(cudaMallocHost(&emb_h_, (size_t) cap_rows_ * erow));
             for (int i = 0; i < T; ++i) memcpy(emb_h_ + (size_t) i * erow, emb->data + (size_t) tokens[i] * erow, erow);
             for (auto & S : rk_) {
                 CK(cudaSetDevice(S.dev));
@@ -1680,7 +1807,7 @@ void tp_model::embed(const std::vector<int32_t> & tokens) {
     if (T > 8) {
         // long batches (per-op prompt rows, the MTP prompt catch-up): gathered on the host into pinned memory, one upload
         // per GPU (as forward_prefill, the same bytes). Safe to rewrite: every caller syncs its streams before the next
-        if (!emb_h_) CK(cudaMallocHost(&emb_h_, (size_t) max_batch_ * erow));
+        if (!emb_h_) CK(cudaMallocHost(&emb_h_, (size_t) cap_rows_ * erow));
         for (int i = 0; i < T; ++i) memcpy(emb_h_ + (size_t) i * erow, emb->data + (size_t) tokens[i] * erow, erow);
         for (auto & S : rk_) {
             CK(cudaSetDevice(S.dev));
@@ -1704,7 +1831,7 @@ void tp_model::embed(const std::vector<int32_t> & tokens) {
 // keep_states (T > 1): the delta net also saves the state after every token but the last (rollback snapshots).
 // kv_only (attention layers): only attn_norm + K / V (k_norm, rope) + the cache append, the same ops in the same order as
 // the full block (identical cache bytes); no Q, attention, output projection or FFN, S.x unchanged (MTP prompt catch-up).
-void tp_model::layer(int il, int p0, int T, bool keep_states, bool kv_only) {
+void tp_model::layer(int il, int p0, int T, bool keep_states, bool kv_only, bool no_ffn) {
     const int R = (int) rk_.size();
     const bool attn = il >= L_ || (il + 1) % full_attn_interval_ == 0;
     if (kv_only && !attn) throw std::runtime_error("layer: kv_only needs an attention layer");
@@ -1794,6 +1921,8 @@ void tp_model::layer(int il, int p0, int T, bool keep_states, bool kv_only) {
     dbg_trace("mix", il, T);
     allreduce_add(T);
     dbg_trace("ar1", il, T);
+    if (no_ffn) return;   // tp_train: S.x = the residual entering this layer's FFN
+    if (trc_armed_ && il < L_) for (int r = 0; r < R; ++r) trace_vec(r, trc_mix(il), rk_[r].x + (size_t) (T - 1) * E_, rk_[r].s);
     for (int r = 0; r < R; ++r) {
         rank_state & S = rk_[r];
         CK(cudaSetDevice(S.dev));
@@ -1805,6 +1934,7 @@ void tp_model::layer(int il, int p0, int T, bool keep_states, bool kv_only) {
     }
     allreduce_add(T);
     dbg_trace("ar2", il, T);
+    if (trc_armed_ && il < L_) for (int r = 0; r < R; ++r) trace_vec(r, trc_ffn(il), rk_[r].x + (size_t) (T - 1) * E_, rk_[r].s);
 }
 
 std::vector<float> tp_model::forward(const std::vector<int32_t> & tokens) { return forward_n(tokens, 1, false); }
@@ -1835,6 +1965,7 @@ std::vector<float> tp_model::forward_n(const std::vector<int32_t> & tokens, int 
         // ubatch chunking: chunks of max_batch tokens in order; the last one keeps >= n_logits rows
         const std::vector<int> ch = ubatch_chunks(T, n_logits);
         // the prefill ring stays ours across the chunks: no lend between them (idle_scratch)
+        if (pf_gemm_rows() > 0) return forward_subs(tokens, ch, n_logits);   // (P100E_PF_GEMM_ROWS: the same chunks)
         std::optional<lend_gate::busy_scope> ring_busy;
         if (pf_env && prefill_ok()) ring_busy.emplace(ring_gate_);
         int i = 0;
@@ -1872,6 +2003,132 @@ std::vector<float> tp_model::forward_n(const std::vector<int32_t> & tokens, int 
         }
     }
     return logits;
+}
+
+// P100E_PF_GEMM_ROWS (read per forward, so --ab can compare it in one process): 0 / unset = off; N > max_batch = up to N
+// rows per prefill forward (clamped to the buffers sized at load, cap_rows_). Off in net / pipe mode.
+int tp_model::pf_gemm_rows() const {
+    const char * e = getenv("P100E_PF_GEMM_ROWS");
+    const int n = e && *e ? std::min(atoi(e), cap_rows_) : 0;
+    return n > max_batch_ && !net_ && !pnet_ ? n : 0;
+}
+
+int tp_model::prefill_call_rows() const {
+    const int n = pf_gemm_rows();
+    return n > 0 ? n / max_batch_ * max_batch_ : max_batch_;   // whole ubatches: the call grid stays the ubatch grid
+}
+
+std::vector<float> tp_model::forward_subs(const std::vector<int32_t> & tokens, const std::vector<int> & subs_in, int n_logits,
+                                          const sub_fn & after, std::vector<state_snap> * snaps) {
+    static const bool pf_env = !getenv("P100E_PF") || atoi(getenv("P100E_PF")) != 0;
+    static const int fast_maxt = getenv("P100E_FAST_MAXT") ? atoi(getenv("P100E_FAST_MAXT")) : 8;
+    auto envi = [](const char * nm, int d) { const char * e = getenv(nm); return e && *e ? atoi(e) : d; };
+    check_ok();
+    if (!pool_ok_) throw std::runtime_error("forward: KV pool not allocated (alloc_pool)");
+    int tot = 0;
+    for (int c : subs_in) {
+        if (c < 1 || c > max_batch_) throw std::runtime_error("forward_subs: chunk size out of range");
+        tot += c;
+    }
+    if (subs_in.empty() || tot != (int) tokens.size()) throw std::runtime_error("forward_subs: chunks do not cover the tokens");
+    const uint64_t sat0 = pf_sat_total_;
+    // P100E_PF_SHORT_DECODE=N (default 0 = off): a chunk of fast_maxt < c <= N rows runs as ceil(c / 4)
+    // fused decode-path forwards of <= 4 rows (forward_classic, the MTP verify shape: no f16 weight unpack, CUDA graphs)
+    // instead of one prefill forward. Each piece is its own chunk for after() (the MTP catch-up per piece, h_row0 0).
+    // NOT bit-identical: those rows get the decode numerics (GEMV) where they had the prefill's (f16 fold GEMM).
+    const int short_dec = envi("P100E_PF_SHORT_DECODE", 0);
+    const bool dec_ok = short_dec > fast_maxt && use_fast_ && fuse_ && plan_ok_ && !net_ && !pnet_ && !mm_;
+    std::vector<int> subs;
+    std::vector<char> dec;   // subs[j] is a decode piece
+    for (size_t q = 0; q < subs_in.size(); ++q) {
+        const int c = subs_in[q];
+        if (dec_ok && c > fast_maxt && c <= short_dec && (q + 1 < subs_in.size() || n_logits == 1)) {
+            const int np = (c + 3) / 4;
+            for (int u = 0; u < np; ++u) { subs.push_back(c * (u + 1) / np - c * u / np); dec.push_back(1); }
+        } else {
+            subs.push_back(c);
+            dec.push_back(0);
+        }
+    }
+    // grouping: chunk j may share a forward when one forward of it alone would take the prefill pipeline with the
+    // per-forward choices of any longer chunk (T >= 64: fold attention by T, no fused q4k dequant; T > fast_maxt), and
+    // the last chunk only when it returns one logit row. Not with images (forward_mm) or keep_states (not offered here).
+    // P100E_PF_GROUP_MIN (default 64): the smallest chunk that may share. Every choice of the
+    // prefill forward that depends on rows is made per mixer step (attention fold / kernel by the step's rows and start,
+    // the delta-net per step) or is per row (GEMMs, norms, prescale, exchange; P100E_PF_FUSEDQ* are same-bits), so any
+    // value > fast_maxt (9 with the default 8) keeps the logits / KV / state bit-identical to one forward per chunk. A
+    // value <= fast_maxt also lets chunks of <= fast_maxt rows join (those rows then get the prefill numerics instead of
+    // the decode path's: not bit-identical); a group is never smaller than fast_maxt + 1 rows.
+    const int gmin = std::max(1, envi("P100E_PF_GROUP_MIN", 64));
+    const int G = pf_gemm_rows();
+    const bool grp = G > 0 && pf_env && prefill_ok() && !mm_;
+    const int n = (int) subs.size();
+    auto groupable = [&](int j) {
+        return grp && !dec[j] && subs[j] >= gmin && (subs[j] > fast_maxt || gmin <= fast_maxt) && (j + 1 < n || n_logits == 1);
+    };
+    // state snapshots (P100E_PF_CUT_FUSE, engine_tp): a position at the end of a forward is saved after it
+    // (state_save); one at a step boundary inside a grouped forward by forward_prefill, between the steps' scans
+    auto snap_after = [&]() {
+        if (!snaps) return;
+        for (auto & sn : *snaps)
+            if (!sn.done && sn.pos == sq().n_past) { state_save(active_, sn.dst); sn.done = true; }
+    };
+    struct snap_scope {   // pf_snaps_ is only set while this call runs
+        std::vector<state_snap> *& p;
+        snap_scope(std::vector<state_snap> *& p_, std::vector<state_snap> * v) : p(p_) { p = v; }
+        ~snap_scope() { p = nullptr; }
+    } snap_sc(pf_snaps_, snaps);
+    std::optional<lend_gate::busy_scope> ring_busy;
+    if (pf_env && prefill_ok()) ring_busy.emplace(ring_gate_);
+    std::vector<float> l;
+    float amax = -1.0f;
+    int i = 0;
+    for (int j = 0; j < n;) {
+        int k = j + 1, rows = subs[j];
+        if (groupable(j))
+            while (k < n && groupable(k) && rows + subs[k] <= G) rows += subs[k++];
+        if (k > j + 1 && rows <= fast_maxt) { k = j + 1; rows = subs[j]; }   // (only small chunks: no prefill group)
+        const int p0 = sq().n_past;
+        const std::vector<int32_t> tk(tokens.begin() + i, tokens.begin() + i + rows);
+        if (k == j + 1 && dec[j]) {
+            // decode piece: logits of every row (the fused verify shape), the last row's kept. keep_states when the
+            // rollback snapshots allow it: the shape decode warm-up captured graphs for (the snapshots are scratch
+            // until the next verify; rb_join in forward_n orders any pending rollback first)
+            l = forward_n(tk, rows, n_snap_ >= rows - 1);
+            l.erase(l.begin(), l.end() - VOCAB_);
+        } else if (k == j + 1) {
+            l = forward_n(tk, k == n ? n_logits : 1, false);
+        } else {
+            if (p0 + rows > n_ctx_) throw std::runtime_error("context full");
+            rb_join();
+            ensure_pages(active_, p0 + rows);
+            l = forward_prefill(tk, std::vector<int>(subs.begin() + j, subs.begin() + k));
+            static const bool dbg_hash = getenv("P100E_LOGITS_HASH") != nullptr;
+            if (dbg_hash) {
+                uint64_t h = 1469598103934665603ull;
+                double sum = 0;
+                for (size_t v = 0; v < (size_t) VOCAB_; ++v) {
+                    uint32_t u; memcpy(&u, &l[v], 4); h = (h ^ u) * 1099511628211ull; sum += l[v];
+                }
+                printf("LOGITS T=%d n_past=%d hash %016llx sum %.6f (%d chunks)\n", rows, sq().n_past, (unsigned long long) h,
+                       sum, k - j);
+            }
+        }
+        snap_after();
+        amax = std::max(amax, pf_wire_amax_);
+        if (after) {
+            int h0 = 0;
+            for (int q = j; q < k; ++q) {
+                after(p0 + h0, h0, std::vector<int32_t>(tokens.begin() + i + h0, tokens.begin() + i + h0 + subs[q]));
+                h0 += subs[q];
+            }
+        }
+        i += rows;
+        j = k;
+    }
+    pf_sat_last_ = pf_sat_total_ != sat0;
+    pf_wire_amax_ = amax;
+    return l;
 }
 
 std::vector<int32_t> tp_model::forward_ids(const std::vector<int32_t> & tokens, int n_rows, bool keep_states) {
@@ -1946,6 +2203,10 @@ std::vector<float> tp_model::forward_classic(const std::vector<int32_t> & tokens
     // fused: T = 1 decode, or an MTP verify batch (T <= 4, logits for every row)
     const bool fused = use_fast_ && fuse_ && plan_ok_ && (T == 1 || (fuse_multi && T <= 4 && n_logits == T));
     const bool keep = keep_states && T > 1;   // T = 1 keeps no snapshots either way
+    if (trc_on_) {
+        trace_begin(T, sq().n_past, fused ? TRC_FUSED : TRC_PEROP);
+        for (int r = 0; r < R; ++r) trace_vec(r, 0, rk_[r].x + (size_t) (T - 1) * E_, rk_[r].s);
+    }
     bool capture = false, net_capt = false;
     if (fused && net_) {
         // net mode: every fused step starts at allreduce parity 0 (the streams are idle after the
@@ -1967,6 +2228,14 @@ std::vector<float> tp_model::forward_classic(const std::vector<int32_t> & tokens
         for (int il = lb_; il < le_; ++il) layer(il, sq().n_past, T, keep_states);   // (pipe mode: this node's layers)
     }
 
+    if (train_cut_) {   // tp_train: S.x is read by the trainer, no logits
+        for (int r = 0; r < R; ++r) { CK(cudaSetDevice(rk_[r].dev)); CK(cudaStreamSynchronize(rk_[r].s)); }
+        check_ar();
+        sq().n_past += T;
+        sq().toks.insert(sq().toks.end(), tokens.begin(), tokens.end());
+        last_T_ = T;
+        return {};
+    }
     if (!has_head()) {
         // pipe node 0: S.x holds the residual after its last layer (fused: folded by fused_body), every
         // rank the same replica; rank 0's rows go to node 1, which returns the greedy ids or the logit rows
@@ -1991,6 +2260,7 @@ std::vector<float> tp_model::forward_classic(const std::vector<int32_t> & tokens
         // hn rows (all of them with the MTP head loaded, else the logit rows); logits for the last n_logits rows
         const int hr = n_nextn_ > 0 ? T : n_logits;
         norm(S.x + (int64_t) (T - hr) * E_, S.f["output_norm.weight"], S.hn + (int64_t) (T - hr) * E_, hr, E_, S.s);
+        if (trc_armed_) trace_vec(r, trc_out(), S.hn + (size_t) (T - 1) * E_, S.s);
         matmul(r, "output.weight", S.hn + (int64_t) (T - n_logits) * E_, S.logits, n_logits);
     }
     const int l0 = fused ? T - n_logits : 0;   // first logit row to return in S.logits
@@ -2012,6 +2282,7 @@ std::vector<float> tp_model::forward_classic(const std::vector<int32_t> & tokens
     sq().n_past += T;
     sq().toks.insert(sq().toks.end(), tokens.begin(), tokens.end());
     last_T_ = T;
+    if (trc_armed_) trace_end(tokens.back(), ids ? argmax_collect(n_logits).back() : trc_argmax((size_t) n_logits - 1));
     if (capture) capture_graph(T, keep);   // records only (nothing runs): the results above are untouched
     if (net_capt) net_capture(T);          // likewise (no network traffic either)
     if (ids) {
@@ -2041,6 +2312,10 @@ void tp_model::fused_body(int T, bool keep_states, int nseq) {
         rank_state & S = rk_[r];
         CK(cudaSetDevice(S.dev));
         norm_in(r, S.f["output_norm.weight"], true, T);
+        if (trc_armed_) {
+            trace_vec(r, trc_ffn(L_ - 1), S.x + (size_t) (T - 1) * E_, S.s);
+            trace_vec(r, trc_out(), S.cur + (size_t) (T - 1) * E_, S.s);
+        }
         fast::matvec_prequantized(S.w["output.weight"].pk, S.cur, S.aq, S.logits, T, S.s);
         // hn = output_norm(x) of every row: the MTP head's h input
         if (n_nextn_ > 0) CK(cudaMemcpyAsync(S.hn, S.cur, (size_t) T * E_ * 4, cudaMemcpyDeviceToDevice, S.s));
@@ -2101,6 +2376,8 @@ bool tp_model::capture_body(const std::function<void()> & body, step_graph & G, 
         if (e != cudaSuccess && err.empty()) err = std::string(what) + ": " + cudaGetErrorString(e);
         return e == cudaSuccess;
     };
+    vram::note_graph(G.T == 0 ? "draft-head graph (T not known here)" : G.nseq > 1 ? "step graph (batched)" : "step graph", G.T);   // VRAM lock: a shape the warm-up missed
+    trc_armed_ = false;   // (after a forward that threw: a graph must not record trace copies)
     const int buf0 = ar_buf_, cur0 = ar_cur_;
     const int sig0 = sig_last_;
     if (sig_last_ < 0) sig_last_ = 1;   // the graph assumes this word holds the latest (launch_graph equalizes if not)
@@ -2210,6 +2487,9 @@ void tp_model::launch_graph(const step_graph & G) {
 //    (no Python) defines P100E_PF_SASS_DEFAULT=0.
 //  - P100E_PF_FUSEDQ=1 (default off): q4kr weights are not unpacked to the f16 ring; the fold
 //    GEMM reads them packed and dequantizes in its tile loads (fast::fold_opts::q4k). Same bits.
+//  - P100E_PF_FUSEDQ4R (default 0 off; 1 always, 2 T <= P100E_PF_FUSEDQ4R_TMAX = 32): the same for q4r
+//    (Q4_0) weights (fast::fold_opts::q4r): a short prompt read does not write + read the f16 copy of every Q4_0
+//    weight (most of a Q4_0 model). Same bits.
 //  - P100E_GDN_CHUNKED (P25, fork GGML_CUDA_GDN_CHUNKED): 1 = the chunked delta net (fast/gdn_chunked.cu, fp32), 2 = its
 //    fp64 mode, 0 = the sequential scan. Different rounding (see gdn_chunked.cuh); scratch = w_scratch.
 // =====================================================================================================================
@@ -2227,6 +2507,7 @@ struct pf_wentry {
     std::vector<cudaEvent_t> done;         // reads done (one per chunk stream)
     bool consumed = false;                 // all reads enqueued (done events recorded)
     bool fused = false;                    // P100E_PF_FUSEDQ: read packed by the GEMM, no ring space, no ready event
+    bool q4r = false;                      // (fused) P100E_PF_FUSEDQ4R: q4r (Q4_0) rows, else q4kr
 };
 
 struct pf_rank {
@@ -2250,6 +2531,7 @@ struct pf_rank {
     void * host[2] = {};                           // P100E_PF_HOST_XCHG: pinned staging per parity ([max_batch][E] f32)
     int unpack_impl = 1;                           // fast::packed_to_f16 implementation for this forward
     bool fusedq = false;                           // P100E_PF_FUSEDQ: q4kr weights dequantized inside the fold GEMM
+    bool fusedq4r = false;                         // P100E_PF_FUSEDQ4R: q4r (Q4_0) weights likewise
 
     cudaEvent_t ev() {
         if (pool.empty()) {
@@ -2279,6 +2561,16 @@ struct pf_rank {
             pf_wentry e;
             e.w = w;
             e.fused = true;
+            live.push_back(e);
+            return true;
+        }
+        // q4r rows are 18 * n_in / 32 bytes: 8-byte aligned when n_in % 128 == 0 (what pack_weight requires for q4r)
+        if (fusedq4r && w->pk.data && w->pk.layout == fast::LAYOUT_Q4R && w->n_in % 128 == 0 &&
+            (uintptr_t) w->pk.data % 16 == 0) {
+            pf_wentry e;
+            e.w = w;
+            e.fused = true;
+            e.q4r = true;
             live.push_back(e);
             return true;
         }
@@ -2446,8 +2738,8 @@ void tp_model::pf_setup() {
             P->ring_cap = pf_ring_mb() << 19;   // MB -> halves
             CK(cudaMalloc(&P->ring, P->ring_cap * 2));
             P->ldx = LDX;
-            CK(cudaMalloc(&P->x16, (size_t) max_batch_ * LDX * 2));
-            CK(cudaMalloc(&P->xcs, (size_t) max_batch_ * 4));
+            CK(cudaMalloc(&P->x16, (size_t) cap_rows_ * LDX * 2));
+            CK(cudaMalloc(&P->xcs, (size_t) cap_rows_ * 4));
             CK(cudaMalloc(&P->sat, sizeof(int)));
             CK(cudaMemset(P->sat, 0, sizeof(int)));
         } catch (...) {
@@ -2473,10 +2765,20 @@ std::vector<tp_model::idle_mem> tp_model::idle_scratch() {
     return v;
 }
 
-std::vector<float> tp_model::forward_prefill(const std::vector<int32_t> & tokens) {
+std::vector<float> tp_model::forward_prefill(const std::vector<int32_t> & tokens, const std::vector<int> & subs_in) {
     lend_gate::busy_scope ring_busy(ring_gate_);   // waits for a lent ring to come back (idle_scratch)
     const int T = (int) tokens.size();
     const int R = (int) rk_.size();
+    // mixer steps (forward_subs, P100E_PF_GEMM_ROWS): the weight GEMMs, norms, rope, KV append and exchanges run over
+    // all T rows; the attention and the delta-net prep + scan run once per step with that step's (rows, n_past), the
+    // calls one forward per step makes (attn_fold's split and key chunk depend on T)
+    std::vector<int> sb = subs_in.empty() ? std::vector<int>{T} : subs_in;
+    {
+        int t = 0;
+        for (int v : sb) t += v;
+        if (t != T || (sb.size() > 1 && (net_ || pnet_ || mm_))) throw std::runtime_error("forward_prefill: bad mixer steps");
+        if (T > (sb.size() > 1 ? cap_rows_ : max_batch_)) throw std::runtime_error("forward_prefill: batch size out of range");
+    }
     static const int env_ch = getenv("P100E_PF_CHUNKS") ? atoi(getenv("P100E_PF_CHUNKS")) : 4;
     static const bool env_attn = !getenv("P100E_PF_ATTN") || atoi(getenv("P100E_PF_ATTN")) != 0;
     // P100E_PF_FOLD: 0 = fp32 attn_prefill only; 1 (default) = fold-GEMM attention (fast/attn_fold.cu: f16 products,
@@ -2491,8 +2793,11 @@ std::vector<float> tp_model::forward_prefill(const std::vector<int32_t> & tokens
     // (37 ms per layer at 100K: 590 of 810 ms of the forward). The fold
     // path splits the keys over independent streams. Chunks of T >= TMIN take it once n_past >= TMIN_DEPTH.
     const int fold_tmin = envi("P100E_PF_FOLD_TMIN", 64), fold_tdepth = envi("P100E_PF_FOLD_TMIN_DEPTH", 0);
-    const bool use_fold = env_attn && (env_fold == 2 || (env_fold == 1 && sq().n_past + T >= env_fold_min &&
-                                                        (T >= 64 || (T >= fold_tmin && sq().n_past >= fold_tdepth))));
+    // (per mixer step: the step's own rows and start)
+    auto use_fold_at = [&](int Ts, int np) {
+        return env_attn && (env_fold == 2 || (env_fold == 1 && np + Ts >= env_fold_min &&
+                                              (Ts >= 64 || (Ts >= fold_tmin && np >= fold_tdepth))));
+    };
     // (R_: every node's ranks, so a node with one rank still writes the f16 wire its peers expect)
     const bool wire16 = R_ >= 2 && envi("P100E_PF_WIRE16", 1) != 0 && !pf_wire16_off_;
     const bool host_xchg = R == 2 && !net_ && envi("P100E_PF_HOST_XCHG", 0) != 0;
@@ -2504,6 +2809,11 @@ std::vector<float> tp_model::forward_prefill(const std::vector<int32_t> & tokens
     // It loses at pp2048 but removes the 24.5 GB/forward f16 unpack write+read that dominates T<=64
     const int fq = envi("P100E_PF_FUSEDQ", 2);
     const bool fusedq = fq == 1 || (fq == 2 && (int) tokens.size() <= envi("P100E_PF_FUSEDQ_TMAX", 32));
+    // P100E_PF_FUSEDQ4R (short prompt reads): the same for q4r (Q4_0) weights, the bulk of a Q4_0 model.
+    // 0 (default) off = every weight unpacked to the f16 ring; 1 always; 2 only T <= P100E_PF_FUSEDQ4R_TMAX
+    // (default 32). Same bits as the unpack + fold (fold_seg_q4k_kernel<.., Q4R>, tests/fast_fusedq_test.cu q4_0).
+    const int fq4 = envi("P100E_PF_FUSEDQ4R", 0);
+    const bool fusedq4r = fq4 == 1 || (fq4 == 2 && T <= envi("P100E_PF_FUSEDQ4R_TMAX", 32));
     const int gdn_chunked = envi("P100E_GDN_CHUNKED", 0);
     const bool wstats = envi("P100E_PF_WIRE_STATS", 0) != 0;
     const int test_sat = envi("P100E_PF_TEST_SAT", 0);
@@ -2515,13 +2825,14 @@ std::vector<float> tp_model::forward_prefill(const std::vector<int32_t> & tokens
         pf_rank & P = *rk_[r].pf;
         P.unpack_impl = unpack_impl;
         P.fusedq = fusedq;
+        P.fusedq4r = fusedq4r;
         if (host_xchg && !P.host[0]) {   // pinned staging, allocated on first use
             CK(cudaSetDevice(P.dev));
-            for (void *& h : P.host) CK(cudaMallocHost(&h, (size_t) max_batch_ * E_ * 4));
+            for (void *& h : P.host) CK(cudaMallocHost(&h, (size_t) cap_rows_ * E_ * 4));
         }
         if (wstats) {   // max |partial| per exchange, zeroed on the main stream (the chunk streams fork from it)
             CK(cudaSetDevice(P.dev));
-            if (!P.wamax) CK(cudaMalloc(&P.wamax, (size_t) 2 * L_ * sizeof(float)));
+            if (!P.wamax) CK(vram::dev_malloc(&P.wamax, (size_t) 2 * L_ * sizeof(float), "prefill wire stats (wamax)"));
             CK(cudaMemsetAsync(P.wamax, 0, (size_t) 2 * L_ * sizeof(float), rk_[r].s));
         }
     }
@@ -2611,15 +2922,16 @@ std::vector<float> tp_model::forward_prefill(const std::vector<int32_t> & tokens
             for (int c = 0; c < nch; ++c) {
                 // one launch for the f16 ring weights, one for the fused (packed q4kr) ones (P100E_PF_FUSEDQ); every
                 // output is computed whole by one block either way, so the split changes no value
-                for (int fz = 0; fz < 2; ++fz) {
+                // (fz 2: the fused q4r ones, P100E_PF_FUSEDQ4R, a launch of their own)
+                for (int fz = 0; fz < 3; ++fz) {
                     fast::fold_seg segs[4];
                     int ns = 0;
                     for (size_t i = 0; i < es.size(); ++i) {
-                        if (es[i]->fused != (fz == 1)) continue;
+                        if ((es[i]->fused ? (es[i]->q4r ? 2 : 1) : 0) != fz) continue;
                         if (es[i]->w->n_in != K) throw std::runtime_error("prefill: group with different n_in");
                         if (!fz) CK(cudaStreamWaitEvent(P.cs[c], es[i]->ready, 0));
                         fast::fold_seg & sg = segs[ns++];
-                        sg.w = fz ? (const half *) es[i]->w->pk.data : P.ring + es[i]->off;
+                        sg.w = fz ? (const half *) es[i]->w->pk.data : P.ring + es[i]->off;   // (fused: packed rows)
                         sg.ldy = es[i]->w->n_out;
                         sg.rows = (int) es[i]->w->n_out;
                         if (o16) sg.y16 = (half *) y[i] + (int64_t) cb[c] * sg.ldy;
@@ -2627,6 +2939,7 @@ std::vector<float> tp_model::forward_prefill(const std::vector<int32_t> & tokens
                     }
                     if (!ns) continue;
                     o.q4k = fz == 1;
+                    o.q4r = fz == 2;
                     fast::fold_gemm(segs, ns, P.x16 + (int64_t) cb[c] * P.ldx, P.ldx, P.xcs + cb[c],
                                     cb[c + 1] - cb[c], K, P.cs[c], o);
                 }
@@ -2648,7 +2961,7 @@ std::vector<float> tp_model::forward_prefill(const std::vector<int32_t> & tokens
     const size_t esz = wire16 ? 2 : 4;   // bytes per exchanged value
     // rank r's landing buffer of parity p (bytes) for the partials of sender slot j (R > 2: q < r ? q : q - 1; R = 2: 0)
     auto landing = [&](int r, int p, int j = 0) {   // (R_ - 1 sender slots: net mode counts every node's ranks)
-        return (char *) rk_[r].peer + ((size_t) p * std::max(1, R_ - 1) + j) * max_batch_ * E_ * esz;
+        return (char *) rk_[r].peer + ((size_t) p * std::max(1, R_ - 1) + j) * cap_rows_ * E_ * esz;
     };
     // net mode, per chunk: every local rank's partial chunk D2H into its pinned slot (net_tx_), the local
     // peers get theirs by device copy as in one process; once the D2H copies are done, ONE message per node carries
@@ -2865,7 +3178,7 @@ std::vector<float> tp_model::forward_prefill(const std::vector<int32_t> & tokens
         embed(tokens);     // multimodal rows: token rows + the image rows' f32 embeddings
     } else {
         check_tokens(tokens, VOCAB_, "forward_prefill");
-        if (!emb_h_) CK(cudaMallocHost(&emb_h_, (size_t) max_batch_ * erow));
+        if (!emb_h_) CK(cudaMallocHost(&emb_h_, (size_t) cap_rows_ * erow));
         for (int i = 0; i < T; ++i) memcpy(emb_h_ + (size_t) i * erow, emb->data + (size_t) tokens[i] * erow, erow);
         for (int r = 0; r < R; ++r) {
             rank_state & S = rk_[r];
@@ -2874,6 +3187,14 @@ std::vector<float> tp_model::forward_prefill(const std::vector<int32_t> & tokens
             dequant_f32(emb->type, S.w_scratch, S.x, (int64_t) T * E_, S.s);
         }
     }
+    if (trc_on_) {
+        trace_begin(T, n_past, TRC_PREFILL);
+        for (int r = 0; r < R; ++r) trace_vec(r, 0, rk_[r].x + (size_t) (T - 1) * E_, rk_[r].s);
+    }
+    // the last row sits in the last chunk: that chunk's stream runs the row's add, the copy goes right behind it
+    auto trace_x = [&](int vec) {
+        if (trc_armed_) for (int r = 0; r < R; ++r) trace_vec(r, vec, rk_[r].x + (size_t) (T - 1) * E_, rk_[r].pf->cs[nch - 1]);
+    };
     fork();
     for (int c = 0; c < nch; ++c)
         for (int r = 0; r < R; ++r) {
@@ -2882,6 +3203,21 @@ std::vector<float> tp_model::forward_prefill(const std::vector<int32_t> & tokens
             fast::add_norm_prescale(rk_[r].x + (size_t) cb[c] * E_, nullptr, nullptr, rk_[r].f[bn(lb_, "attn_norm.weight")],
                                     eps_, cb[c + 1] - cb[c], E_, P.x16 + (int64_t) cb[c] * P.ldx, P.ldx, P.xcs + cb[c],
                                     P.cs[c]);
+        }
+
+    // state snapshots requested at a step boundary inside this forward (forward_subs, P100E_PF_CUT_FUSE): (step index
+    // after which, request); pinned host buffers, the uneven split's tail zeroed as state_save does
+    std::vector<std::pair<int, state_snap *>> mid_snaps;
+    if (pf_snaps_ && sb.size() > 1 && lb_ == 0 && le_ == L_ && !net_ && !pnet_)
+        for (auto & sn : *pf_snaps_) {
+            if (sn.done || sn.dst.size() != rk_.size()) continue;
+            for (int s0 = 0, si = 0; si + 1 < (int) sb.size(); ++si) {
+                s0 += sb[si];
+                if (n_past + s0 != sn.pos) continue;
+                mid_snaps.push_back({si, &sn});
+                for (int r = 0; r < R; ++r)
+                    if (state_bytes(r) < state_bytes()) memset(sn.dst[r] + state_bytes(r), 0, state_bytes() - state_bytes(r));
+            }
         }
 
     for (int il = lb_; il < le_; ++il) {   // (pipe mode: this node's layers)
@@ -2905,28 +3241,51 @@ std::vector<float> tp_model::forward_prefill(const std::vector<int32_t> & tokens
                 fast::kv_cache kv = kv_seq(r, il);
                 fast::kv_append(kv, S.e, S.g, n_past, T, S.s);
                 const float scale = 1.0f / sqrtf((float) HD_);
-                const bool folded = use_fold && fast::attn_fold(S.c, kv, S.b, T, n_past, Hl, scale, S.w_scratch,
-                                                                scratch_elems_ * 4, S.s);
-                if (!folded && !(env_attn && fast::attn_prefill(S.c, kv, S.b, T, n_past, Hl, scale, S.s)) &&
-                    !(pf_tiny_attn() && T > 4 && T <= fast::ATTN_MAX_ROWS &&
-                      fast::attn_decode2(S.c, kv, S.b, T, n_past, nullptr, Hl, scale, S.s))) {
-                    for (int t0 = 0; t0 < T; t0 += 4) {
-                        const int nt = std::min(4, T - t0);
-                        if (!fast::attn_decode(S.c + (size_t) t0 * Hl * HD_, kv, S.b + (size_t) t0 * Hl * HD_, nt,
-                                               n_past + t0, Hl, scale, S.s))
-                            throw std::runtime_error("fast::attn_decode: no kernel ran");
+                for (int s0 = 0, si = 0; si < (int) sb.size(); s0 += sb[si++]) {
+                    const int Ts = sb[si], np = n_past + s0;
+                    const size_t ro = (size_t) s0 * Hl * HD_;
+                    float * q = S.c + ro, * o = S.b + ro;
+                    const bool folded = use_fold_at(Ts, np) && fast::attn_fold(q, kv, o, Ts, np, Hl, scale, S.w_scratch,
+                                                                              scratch_elems_ * 4, S.s);
+                    if (!folded && !(env_attn && fast::attn_prefill(q, kv, o, Ts, np, Hl, scale, S.s)) &&
+                        !(pf_tiny_attn() && Ts > 4 && Ts <= fast::ATTN_MAX_ROWS &&
+                          fast::attn_decode2(q, kv, o, Ts, np, nullptr, Hl, scale, S.s))) {
+                        for (int t0 = 0; t0 < Ts; t0 += 4) {
+                            const int nt = std::min(4, Ts - t0);
+                            if (!fast::attn_decode(q + (size_t) t0 * Hl * HD_, kv, o + (size_t) t0 * Hl * HD_, nt,
+                                                   np + t0, Hl, scale, S.s))
+                                throw std::runtime_error("fast::attn_decode: no kernel ran");
+                        }
                     }
                 }
                 k::sigmoid_mul(S.b, S.d, (int64_t) T * Hl * HD_, S.s);
             } else {
                 fast::GdnWeights gw{S.f[bn(il, "ssm_conv1d.weight")], S.f[bn(il, "ssm_dt.bias")], S.f[bn(il, "ssm_a")],
                                     S.f[bn(il, "ssm_norm.weight")]};
-                // gdn_layer = gdn_prep + gdn_scan; the chunked scan (P25) replaces the second step when it applies
-                fast::gdn_prep(S.a, S.conv_state[il], gw, S.e, S.d, S.c, S.e, S.d, T, HKl, HVl, DK_, eps_, S.s);
-                if (!(gdn_chunked > 0 &&
-                      fast::gdn_scan_chunked(S.c, S.e, S.d, S.b, gw.norm_w, S.ssm_state[il], S.g, T, HKl, HVl, DK_, eps_,
-                                             S.w_scratch, scratch_elems_ * 4, S.s, gdn_chunked)))
-                    fast::gdn_scan(S.c, S.e, S.d, S.b, gw.norm_w, S.ssm_state[il], S.g, T, HKl, HVl, DK_, eps_, S.s);
+                // gdn_layer = gdn_prep + gdn_scan; the chunked scan (P25) replaces the second step when it applies.
+                // Per mixer step: the conv / recurrent state carries from one step to the next in place
+                const int64_t Cr = 2 * (int64_t) HKl * DK_ + (int64_t) HVl * DV_, Zr = (int64_t) HVl * DV_;
+                for (int s0 = 0, si = 0; si < (int) sb.size(); s0 += sb[si++]) {
+                    const int Ts = sb[si];
+                    float * xa = S.a + s0 * Cr, * y = S.c + s0 * Cr, * de = S.e + (int64_t) s0 * HVl,
+                          * be = S.d + (int64_t) s0 * HVl, * z = S.b + s0 * Zr, * out = S.g + s0 * Zr;
+                    fast::gdn_prep(xa, S.conv_state[il], gw, de, be, y, de, be, Ts, HKl, HVl, DK_, eps_, S.s);
+                    if (!(gdn_chunked > 0 &&
+                          fast::gdn_scan_chunked(y, de, be, z, gw.norm_w, S.ssm_state[il], out, Ts, HKl, HVl, DK_, eps_,
+                                                 S.w_scratch, scratch_elems_ * 4, S.s, gdn_chunked)))
+                        fast::gdn_scan(y, de, be, z, gw.norm_w, S.ssm_state[il], out, Ts, HKl, HVl, DK_, eps_, S.s);
+                    // a state snapshot at this step's end (forward_subs, P100E_PF_CUT_FUSE): this layer's conv / ssm
+                    // state now is what a forward ending here leaves; copied (state_save's [conv | ssm] layout, layer
+                    // gdn_of_[il]) in stream order before the next step's prep / scan updates it in place
+                    for (const auto & ms : mid_snaps) {
+                        if (ms.first != si) continue;
+                        char * d = ms.second->dst[r];
+                        const int g = gdn_of_[il];
+                        CK(cudaMemcpyAsync(d + (size_t) g * S.csz * 4, S.conv_state[il], S.csz * 4, cudaMemcpyDeviceToHost, S.s));
+                        CK(cudaMemcpyAsync(d + ((size_t) n_gdn_ * S.csz + (size_t) g * S.ssz) * 4, S.ssm_state[il],
+                                           S.ssz * 4, cudaMemcpyDeviceToHost, S.s));
+                    }
+                }
             }
         }
         fork();
@@ -2937,6 +3296,7 @@ std::vector<float> tp_model::forward_prefill(const std::vector<int32_t> & tokens
         dbg_trace("mix", il, T);
         exchange(bn(il, "post_attention_norm.weight"));
         dbg_trace("ar1", il, T);
+        trace_x(trc_mix(il));
         // FFN per chunk: gate/up (one launch), SwiGLU fused into the prescale, down -> part; exchange + next attn_norm
         cross_wait(false);
         gemm_group([&](int r) { return std::vector<float *>{rk_[r].a, rk_[r].b}; });
@@ -2953,6 +3313,7 @@ std::vector<float> tp_model::forward_prefill(const std::vector<int32_t> & tokens
         // (the last layer here: add only. Pipe node 0's S.x then holds the complete residual node 1 starts from)
         exchange(il + 1 < le_ ? bn(il + 1, "attn_norm.weight") : std::string());
         dbg_trace("ar2", il, T);
+        trace_x(trc_ffn(il));
     }
     join();
     for (int r = 0; r < R; ++r) {   // the weight stream too, so the final sync covers it
@@ -2962,13 +3323,14 @@ std::vector<float> tp_model::forward_prefill(const std::vector<int32_t> & tokens
         CK(cudaStreamWaitEvent(rk_[r].s, P.ev_wjoin, 0));
     }
 
-    if (!has_head()) pipe_x_d2h(T);   // pipe node 0: rank 0's residual rows -> the handoff staging (sent after the sync)
+    if (!has_head() && !train_cut_) pipe_x_d2h(T);   // pipe node 0: rank 0's residual rows -> the handoff staging (sent after the sync)
     for (int r = 0; r < R && has_head(); ++r) {
         rank_state & S = rk_[r];
         dev(r);
         // hn = output_norm(x): every row with the MTP head loaded (its h input for the prompt), else the last row
         const int hr = n_nextn_ > 0 ? T : 1;
         norm(S.x + (int64_t) (T - hr) * E_, S.f["output_norm.weight"], S.hn + (int64_t) (T - hr) * E_, hr, E_, S.s);
+        if (trc_armed_) trace_vec(r, trc_out(), S.hn + (size_t) (T - 1) * E_, S.s);
         matmul(r, "output.weight", S.hn + (int64_t) (T - 1) * E_, S.logits, 1);
         CK(cudaMemcpyAsync(logits_h_ + (size_t) S.v0, S.logits, (size_t) S.VL * 4, cudaMemcpyDeviceToHost, S.s));
     }
@@ -2979,6 +3341,7 @@ std::vector<float> tp_model::forward_prefill(const std::vector<int32_t> & tokens
         CK(cudaStreamSynchronize(rk_[r].s));
         rk_[r].pf->reset();
     }
+    for (auto & ms : mid_snaps) ms.second->done = true;   // (the D2H copies ran on the streams synced above)
     if (net_) net_gather_logits(1);   // the other nodes' vocab slices of the last row
     int nsat = 0;
     if (wire16) {   // saturation guard of the f16 wire: this forward reports it (forward_n -> last_prefill_saturated())
@@ -3024,6 +3387,7 @@ std::vector<float> tp_model::forward_prefill(const std::vector<int32_t> & tokens
     sq().n_past += T;
     sq().toks.insert(sq().toks.end(), tokens.begin(), tokens.end());
     last_T_ = T;
+    if (trc_armed_) trace_end(tokens.back(), trc_argmax(0));
     // the last row's logits from node 1 (counted after n_past moved, as forward_classic does: a node may take either path)
     if (pnet_) pipe_result(1, nullptr);
     return std::vector<float>(logits_h_, logits_h_ + VOCAB_);
@@ -3040,7 +3404,7 @@ void tp_model::logits_rows(int row0, int n, float * host) {
     for (int r = 0; r < R; ++r) {
         rank_state & S = rk_[r];
         CK(cudaSetDevice(S.dev));
-        if (!S.lrows) CK(cudaMalloc(&S.lrows, (size_t) 64 * S.VL * 4));
+        if (!S.lrows) CK(vram::dev_malloc(&S.lrows, (size_t) 64 * S.VL * 4, "KL logit rows (lrows)"));
         // the same rmsnorm call the forwards use for their logit rows, into S.cur (scratch between forwards)
         norm(S.x + (int64_t) row0 * E_, S.f["output_norm.weight"], S.cur + (int64_t) row0 * E_, n, E_, S.s);
     }
@@ -3224,7 +3588,7 @@ void tp_model::reload_env() {
     // kernel choices baked into the captured graphs: P100E_MVWRP_Q* (the decode GEMV kernels) and the decode launch
     // merges (step 6: P100E_MERGE_INPROJ, P100E_GDN_FUSE). A change drops this model's step graphs and bumps
     // kern_epoch_: tp_mtp's draft graphs bake the same fused_layer launches (nextn block), and tp_mtp::check_epoch drops
-    // them before its next run (they would replay the old kernels: same outputs, wrong timings).
+    // them before its next run (they would replay the captured kernels: same outputs, wrong timings).
     bool kern = fast::wrx_reload_env();
     kern = fast::attn_dec2_reload_env() || kern;   // P100E_DEC2_LEAN (decode attention K staging)
     g_pf_tiny_attn = -1;   // P100E_PF_TINY_ATTN (eager classic chunks, no graph)
@@ -3557,12 +3921,15 @@ void tp_model::seq_restore_prefix(int id, int n) {
 
 int tp_model::seq_fork(int src, int n) {
     if (!paged_) throw std::runtime_error("seq_fork needs the paged KV pool");
+    bool off = false;
     {
         const seq_t & q = seqs_.at(src);
-        if (!q.used || q.slot < 0) throw std::runtime_error("seq_fork: source not resident");
+        if (!q.used) throw std::runtime_error("seq_fork: source not found");
+        off = q.slot < 0;
         if (n < 0 || n > q.n_past) throw std::runtime_error("seq_fork: position out of range");
         q.mmt.check_cut(n);
         const int np = (n + (1 << psh_) - 1) >> psh_;
+        if (off && np > q.host_pages) throw std::runtime_error("seq_fork: offloaded page count out of range");
         if (free_slots_.empty()) throw std::runtime_error("seq_fork: no free sequence slot");
         if ((int) free_pages_.size() < np) throw std::runtime_error("seq_fork: KV pool full");
     }
@@ -3571,12 +3938,27 @@ int tp_model::seq_fork(int src, int n) {
     seq_t & d = seqs_.at(id);
     const int np = (n + (1 << psh_) - 1) >> psh_;
     if (np > 0) ensure_pages(id, std::min(np << psh_, n_ctx_));
-    for (auto & S : rk_) {
-        const size_t region = (size_t) n_pages_ * S.pblk;
-        CK(cudaSetDevice(S.dev));
-        for (int i = 0; i < np; ++i)   // every KV layer's K and V of page i: one 2-D copy (rows = 2 x n_kvl, pitch region)
-            CK(cudaMemcpy2DAsync(S.kv_pool + (size_t) d.pages[i] * S.pblk, region, S.kv_pool + (size_t) q.pages[i] * S.pblk,
-                                 region, S.pblk, (size_t) 2 * n_kvl_, cudaMemcpyDeviceToDevice, S.s));
+    if (off) {
+        // Direct H2D prefix fork from offloaded pinned host RAM: leaves src parked (no full GPU restore / re-offload)
+        for (size_t r = 0; r < rk_.size(); ++r) {
+            rank_state & S = rk_[r];
+            const size_t pblk = S.pblk, pb = S.page_bytes, region = (size_t) n_pages_ * pblk;
+            CK(cudaSetDevice(S.dev));
+            const char * h = q.host[r];
+            for (int i = 0; i < np; ++i)
+                for (int kv = 0; kv < 2; ++kv)
+                    CK(cudaMemcpy2DAsync(S.kv_pool + (size_t) kv * n_kvl_ * region + (size_t) d.pages[i] * pblk, region,
+                                         h + (size_t) i * pb + (size_t) kv * n_kvl_ * pblk, pblk, pblk, n_kvl_,
+                                         cudaMemcpyHostToDevice, S.s));
+        }
+    } else {
+        for (auto & S : rk_) {
+            const size_t region = (size_t) n_pages_ * S.pblk;
+            CK(cudaSetDevice(S.dev));
+            for (int i = 0; i < np; ++i)   // every KV layer's K and V of page i: one 2-D copy (rows = 2 x n_kvl, pitch region)
+                CK(cudaMemcpy2DAsync(S.kv_pool + (size_t) d.pages[i] * S.pblk, region, S.kv_pool + (size_t) q.pages[i] * S.pblk,
+                                     region, S.pblk, (size_t) 2 * n_kvl_, cudaMemcpyDeviceToDevice, S.s));
+        }
     }
     sync_all();
     d.n_past = n;
@@ -3604,6 +3986,85 @@ void tp_model::state_save(int id, const std::vector<char *> & dst) {
     sync_all();
 }
 
+// the async checkpoint's device staging copy of one sequence's delta-net state [conv | ssm] (n_gdn x (csz + ssz) x 4
+// bytes: 74.8 MiB per GPU on the 27B), its stream and events
+void tp_model::ck_stage_alloc(rank_state & S) {
+    if (S.ck_s) return;
+    const size_t cb = (size_t) n_gdn_ * S.csz * 4, sb = (size_t) n_gdn_ * S.ssz * 4;
+    CK(vram::dev_malloc(&S.ck_stage, cb + sb, "checkpoint staging (ck_stage)"));
+    CK(cudaStreamCreateWithFlags(&S.ck_s, cudaStreamNonBlocking));
+    CK(cudaEventCreateWithFlags(&S.ev_ck_in, cudaEventDisableTiming));
+    CK(cudaEventCreateWithFlags(&S.ev_ck, cudaEventDisableTiming));
+}
+
+// the async checkpoint staging allocated now (at load), not on the first checkpointed prompt
+void tp_model::reserve_ckpt_stage() {
+    for (auto & S : rk_) {
+        CK(cudaSetDevice(S.dev));
+        ck_stage_alloc(S);
+    }
+}
+
+void tp_model::scrub_after_warmup() {
+    for (const auto & q : seqs_)
+        if (q.used) throw std::runtime_error("scrub_after_warmup: a sequence is still open");
+    rb_join();
+    state_save_join();
+    sync_all();
+    for (auto & S : rk_) {
+        CK(cudaSetDevice(S.dev));
+        if (S.kv_pool) CK(cudaMemset(S.kv_pool, 0, (size_t) n_pages_ * S.page_bytes));
+        CK(cudaMemset(S.conv_pool, 0, (size_t) max_slots_ * n_gdn_ * S.csz * 4));
+        CK(cudaMemset(S.ssm_pool, 0, (size_t) max_slots_ * n_gdn_ * S.ssz * 4));
+        if (S.conv_snp) CK(cudaMemset(S.conv_snp, 0, (size_t) n_gdn_ * n_snap_ * S.csz * 4));
+        if (S.ssm_snp) CK(cudaMemset(S.ssm_snp, 0, (size_t) n_gdn_ * n_snap_ * S.ssz * 4));
+        const size_t wide = (size_t) cap_rows_ * std::max({S.FFl, 2 * S.Hl * HD_, S.Cl, E_});
+        const size_t emb = (size_t) cap_rows_ * E_;
+        for (float * p : {S.a, S.b, S.c, S.d, S.e, S.g}) if (p) CK(cudaMemset(p, 0, wide * 4));
+        for (float * p : {S.x, S.cur, S.part}) if (p) CK(cudaMemset(p, 0, emb * 4));
+        CK(cudaDeviceSynchronize());
+    }
+    // the page and slot free lists in their load-time order: the first request gets the pages / slot a fresh load gives
+    free_pages_.clear();
+    for (int p = n_pages_ - 1; p >= 0; --p) free_pages_.push_back(p);
+    free_slots_.clear();
+    for (int s = max_slots_ - 1; s >= 0; --s) free_slots_.push_back(s);
+    pf_wire16_off_ = false;   // a fresh load starts on the f16 wire
+    last_T_ = 0;
+}
+
+int tp_model::n_graphs() const { return (int) graphs_.size(); }
+
+std::vector<std::string> tp_model::vram_budget() const {
+    std::vector<std::string> out;
+    for (const auto & S : rk_) {
+        CK(cudaSetDevice(S.dev));
+        size_t fr = 0, tot = 0;
+        CK(cudaMemGetInfo(&fr, &tot));
+        const double MiB = 1048576.0;
+        const double kv = (double) n_pages_ * S.page_bytes / MiB;
+        const double snp = (double) n_gdn_ * n_snap_ * (S.csz + S.ssz) * 4 / MiB;
+        const double st = (double) max_slots_ * n_gdn_ * (S.csz + S.ssz) * 4 / MiB;
+        const double ring = S.pf ? (double) S.pf->ring_cap * 2 / MiB : 0.0;
+        const double scr = (double) scratch_elems_ * 4 / MiB;
+        const size_t wide = (size_t) cap_rows_ * std::max({S.FFl, 2 * S.Hl * HD_, S.Cl, E_});
+        const size_t emb = (size_t) cap_rows_ * E_;
+        const double act = (double) (6 * wide + (4 + 2 * (size_t) std::max(1, R_ - 1)) * emb) * 4 / MiB;
+        const double ck = S.ck_stage ? (double) n_gdn_ * (S.csz + S.ssz) * 4 / MiB : 0.0;
+        const double used = (double) (tot - fr) / MiB;
+        const double rest = used - kv - snp - st - ring - scr - act - ck;
+        char b[512];
+        snprintf(b, sizeof b,
+                 "GPU %d: total %.0f, used %.0f, free %.0f MiB | KV pool %.0f (%d pages, %lld tokens), rollback snapshots %.0f "
+                 "(%d rows), state slots %.0f (%d), prefill ring %.0f, f32 scratch %.0f, activations %.0f (cap rows %d), "
+                 "checkpoint staging %.0f, weights + CUDA context + kernels + graphs + rest %.0f",
+                 S.dev, tot / MiB, used, fr / MiB, kv, n_pages_, (long long) pool_tokens(), snp, n_snap_, st, max_slots_, ring,
+                 scr, act, cap_rows_, ck, rest);
+        out.push_back(b);
+    }
+    return out;
+}
+
 void tp_model::state_save_async(int id, const std::vector<char *> & dst) {
     const seq_t & q = seqs_.at(id);
     if (!q.used || q.slot < 0) throw std::runtime_error("state_save_async: sequence not resident");
@@ -3617,10 +4078,7 @@ void tp_model::state_save_async(int id, const std::vector<char *> & dst) {
         if (cb + sb < state_bytes()) memset(dst[r] + cb + sb, 0, state_bytes() - cb - sb);
         CK(cudaSetDevice(S.dev));
         if (!S.ck_s) {
-            CK(cudaMalloc(&S.ck_stage, cb + sb));
-            CK(cudaStreamCreateWithFlags(&S.ck_s, cudaStreamNonBlocking));
-            CK(cudaEventCreateWithFlags(&S.ev_ck_in, cudaEventDisableTiming));
-            CK(cudaEventCreateWithFlags(&S.ev_ck, cudaEventDisableTiming));
+            ck_stage_alloc(S);   // normally done at load (reserve_ckpt_stage); here only when that was skipped
         } else if (ck_pending_) {
             CK(cudaStreamWaitEvent(S.s, S.ev_ck, 0));   // the previous D2H must have left the staging buffer
         }
@@ -3704,10 +4162,14 @@ static const std::vector<std::string> kNumericsNeutralEnv = {
     "P100E_PF_PRIO", "P100E_RB_ASYNC", "P100E_RB_KERNEL", "P100E_WPAD", "P100E_GRAPH",
     "P100E_DRAFT_GRAPH", "P100E_AR_SAFE",
     "P100E_SPLIT",   // the split itself is hashed (identity_init: an uneven split's range table), not its spelling
-    "P100E_MERGE_INPROJ", "P100E_GDN_FUSE"};   // launch merges, bit-identical (record 'STAT p100e decode merges ...')
+    "P100E_TRACE_LAYERS",   // output only (its eager steps = P100E_GRAPH=0)
+    "P100E_MERGE_INPROJ", "P100E_GDN_FUSE",    // launch merges, bit-identical (record 'STAT p100e decode merges ...')
+    // the prompt cache's disk tier (engine_tp): policy and budgets only
+    "P100E_DISK_CKPTS", "P100E_DISK_INFLIGHT_MB", "P100E_DISK_MIN_ROWS", "P100E_DISK_READ_MBPS", "P100E_DISK_PF_TPS",
+    "P100E_DISK_EXIT_S", "P100E_DISK_WRITE_MBPS"};
 
 void tp_model::identity_init() {
-    // an even split (dim / R everywhere) keeps the pre-'tp-uneven' identity: R alone (old session files stay loadable,
+    // an even split (dim / R everywhere) keeps the even-split identity: R alone (old session files stay loadable,
     // the numerics hash unchanged); an uneven one adds its range table (another split = other weights per GPU)
     const uint64_t gpus = (uint64_t) R_ | (split_.even ? 0 : split_.hash() << 8);   // (R_: every node's ranks)
     fp_ = {g_.file_size, (uint64_t) g_.tensors.size(), (uint64_t) E_, (uint64_t) L_, (uint64_t) VOCAB_,
@@ -3735,23 +4197,72 @@ void tp_model::identity_init() {
     numerics_ = h;
 }
 
+// the head of a sequence file (magic, fingerprint, header, tokens): shared by seq_write and seq_detach_host, so a
+// detached host copy written after it is byte-identical to seq_write of the offloaded sequence
+std::vector<char> tp_model::seq_head(int id) const {
+    const seq_t & q = seqs_.at(id);
+    const std::vector<uint64_t> fp = fp_;
+    const int np = q.slot >= 0 ? (int) q.pages.size() : q.host_pages;
+    const int32_t hdr[3] = {q.n_past, (int32_t) q.toks.size(), np};
+    std::vector<char> h;
+    auto put = [&](const void * p, size_t n) { h.insert(h.end(), (const char *) p, (const char *) p + n); };
+    put(kSeqMagic, 8);
+    put(fp.data(), fp.size() * 8);
+    put(hdr, sizeof hdr);
+    put(q.toks.data(), q.toks.size() * 4);
+    return h;
+}
+
+size_t tp_model::seq_read_host_bytes(int id) const {
+    const seq_t & q = seqs_.at(id);
+    const int np = q.slot >= 0 ? (int) q.pages.size() : q.host_pages;
+    size_t t = 0;
+    for (size_t r = 0; r < rk_.size(); ++r) t += (size_t) np * rk_[r].page_bytes + state_bytes((int) r);
+    return t;
+}
+
+size_t tp_model::seq_file_bytes(int id) const {
+    const seq_t & q = seqs_.at(id);
+    return 8 + fp_.size() * 8 + 12 + q.toks.size() * 4 + seq_read_host_bytes(id);
+}
+
+tp_model::host_copy tp_model::seq_detach_host(int id) {
+    net_refuse("seq_detach_host (session files)");
+    seq_t & q = seqs_.at(id);
+    if (!q.used || q.slot >= 0) throw std::runtime_error("seq_detach_host: sequence not offloaded");
+    if (!q.mmt.spans.empty()) throw std::runtime_error("seq_detach_host: sequences with images are not saved (M-RoPE state)");
+    if (q.host.size() != rk_.size()) throw std::runtime_error("seq_detach_host: no host copy");
+    host_copy c;
+    c.head = seq_head(id);
+    for (size_t r = 0; r < rk_.size(); ++r) c.bytes.push_back((size_t) q.host_pages * rk_[r].page_bytes + state_bytes((int) r));
+    c.host = q.host;   // ownership moves to the caller
+    q.host.clear();
+    host_bytes_ -= q.host_bytes;
+    q = seq_t{};
+    if (active_ == id) active_ = -1;
+    return c;
+}
+
+void tp_model::free_host_copy(host_copy & c) {
+    for (char *& h : c.host) if (h) { cudaFreeHost(h); h = nullptr; }
+    c.host.clear();
+}
+
 void tp_model::seq_write(int id, FILE * f) {
     net_refuse("seq_write (session files)");
     seq_t & q = seqs_.at(id);
     if (!q.used) throw std::runtime_error("seq_write: no such sequence");
     if (!q.mmt.spans.empty()) throw std::runtime_error("seq_write: sequences with images are not saved (M-RoPE state)");
     if (!paged_) throw std::runtime_error("seq_write needs the paged KV pool");
-    const std::vector<uint64_t> fp = fingerprint();
     const bool res = q.slot >= 0;
     const int np = res ? (int) q.pages.size() : q.host_pages;
-    const int32_t hdr[3] = {q.n_past, (int32_t) q.toks.size(), np};
     auto wr = [&](const void * p, size_t n) {
         if (n && fwrite(p, 1, n, f) != n) throw std::runtime_error("seq_write: write failed (disk full?)");
     };
-    wr(kSeqMagic, 8);
-    wr(fp.data(), fp.size() * 8);
-    wr(hdr, sizeof hdr);
-    wr(q.toks.data(), q.toks.size() * 4);
+    {
+        const std::vector<char> h = seq_head(id);
+        wr(h.data(), h.size());
+    }
     if (!res) {
         for (size_t r = 0; r < rk_.size(); ++r) wr(q.host[r], (size_t) np * rk_[r].page_bytes + state_bytes((int) r));
         return;
@@ -3863,18 +4374,24 @@ int tp_model::seq_read(FILE * f) {
 
 void tp_model::prefill_setup() {
     if (prefill_ok()) pf_setup();   // the prefill pipeline's streams, f16 weight ring and activation buffers
-    // the decode attention's split scratch (sized for MAX_ROWS rows, allocated on first use)
+    // the decode attention's split scratch, at its largest size (MAX_T rows) now instead of on the first decode (VRAM lock;
+    // the same buffers the first call would have allocated: sized by the fixed split count, so the pointers and values
+    // match a lazy allocation)
     for (auto & S : rk_) {
         CK(cudaSetDevice(S.dev));
         (void) fast::attn_dec2_nsplit(S.HKVl);
+        if (use_fast_ && S.HKVl > 0 && S.Hl > 0) {
+            (void) fast::attn_dec2_reserve(S.Hl, S.HKVl, S.s);
+            (void) fast::attn_decode_reserve(S.HKVl);
+        }
     }
     const gguf_tensor * emb = g_.find("token_embd.weight");
-    if (!emb_h_) CK(cudaMallocHost(&emb_h_, (size_t) max_batch_ * (emb->nbytes / emb->ne[1])));
+    if (!emb_h_) CK(cudaMallocHost(&emb_h_, (size_t) cap_rows_ * (emb->nbytes / emb->ne[1])));
 }
 
 // KV pool: one allocation per GPU, [K | V][kv layer][page][2^psh][row]: each layer's K (and V) pages are one contiguous
 // region, so a sequence on consecutive pages (the free list hands them out in order) reads exactly the contiguous layout
-// of an unpaged cache (TLB / DRAM locality as before paging); a page across layers is a 2-D block (offload: two
+// of an unpaged cache (TLB / DRAM locality); a page across layers is a 2-D block (offload: two
 // cudaMemcpy2DAsync per page and GPU). Every sequence's page table row maps its positions into it. Sized by tokens, or
 // (tokens < 0) by the free memory of the smaller GPU.
 void tp_model::alloc_pool(int64_t tokens, const std::vector<size_t> & reserve_mb, size_t margin_mb) {
@@ -3905,7 +4422,7 @@ void tp_model::alloc_pool(int64_t tokens, const std::vector<size_t> & reserve_mb
             CK(cudaMemGetInfo(&fr, &tot));
             const size_t keep = ((r < (int) res.size() ? res[r] : 0) + margin_mb) << 20;
             // ranks sharing this GPU (local tests: --devices 0,0,0,0) split its free memory: one page of every rank on
-            // it per pool page (equal pages: (free / page) / ranks, the same floor as before)
+            // it per pool page (equal pages: (free / page) / ranks, the same floor)
             size_t share = 0;
             for (const auto & o : rk_) if (o.dev == rk_[r].dev) share += o.page_bytes;
             const int64_t p = fr > keep ? (int64_t) ((fr - keep) / std::max<size_t>(1, share)) : 0;
@@ -3977,7 +4494,8 @@ std::vector<int32_t> tp_model::forward_batch_ids(const std::vector<seq_rows> & b
     int T = 0, nsnap = 0;
     for (int i = 0; i < nseq; ++i) {
         const int Ti = (int) b[i].tokens.size();
-        if (Ti < 1 || Ti > 4) throw std::runtime_error("forward_batch_ids: 1..4 rows per sequence");
+        const int rmax = nseq == 1 ? MAX_ROWS : 4;
+        if (Ti < 1 || Ti > rmax) throw std::runtime_error("forward_batch_ids: row count per sequence out of range");
         for (int j = 0; j < i; ++j) if (b[j].seq == b[i].seq) throw std::runtime_error("forward_batch_ids: duplicate sequence");
         const seq_t & q = seqs_.at(b[i].seq);
         if (!q.used || q.slot < 0) throw std::runtime_error("forward_batch_ids: sequence not resident");
@@ -4023,6 +4541,10 @@ std::vector<int32_t> tp_model::forward_batch_ids(const std::vector<seq_rows> & b
     step_mr_ = mr;
     if (mr) upload_rpos(T);
     embed(toks);
+    if (trc_on_) {
+        trace_begin(T, seqs_[b.back().seq].n_past, TRC_FUSED);   // (row T - 1: the last sequence's last row)
+        for (int r = 0; r < (int) rk_.size(); ++r) trace_vec(r, 0, rk_[r].x + (size_t) (T - 1) * E_, rk_[r].s);
+    }
     bool capture = false;
     step_graph * G = T <= graph_maxt_ ? find_graph(T, keep, nseq) : nullptr;
     if (G) {
@@ -4061,6 +4583,7 @@ std::vector<int32_t> tp_model::forward_batch_ids(const std::vector<seq_rows> & b
         q.n_past += (int) s.tokens.size();
         q.toks.insert(q.toks.end(), s.tokens.begin(), s.tokens.end());
     }
+    if (trc_armed_) trace_end(toks.back(), need_argmax ? argmax_collect(T).back() : trc_argmax((size_t) T - 1));
     if (capture) capture_graph(T, keep, nseq);
     return need_argmax ? argmax_collect(T) : std::vector<int32_t>(T, 0);
 }
@@ -4075,7 +4598,7 @@ std::vector<int32_t> tp_model::forward_batch_ids(const std::vector<seq_rows> & b
 static const char * const kNetControlEnv[] = {
     "P100E_FAST", "P100E_FUSE", "P100E_FUSE_VERIFY", "P100E_PF", "P100E_FAST_MAXT", "P100E_GEMM", "P100E_PF_CHUNKS",
     "P100E_PF_WIRE16", "P100E_PF_TEST_SAT", "P100E_PAGED", "P100E_PAGE_SHIFT", "P100E_SPLIT", "P100E_CONCAT",
-    "P100E_NET"};   // the transport
+    "P100E_NET"};   // the transport (tcp / pdl); P100E_PDL_DEV etc. stay node local
 // (P100E_NET_PREADD sets message sizes: its effective value is agreed in init; P100E_NET_GRAPH / _SPIN are node-local)
 
 void tp_model::net_refuse(const char * what) const {

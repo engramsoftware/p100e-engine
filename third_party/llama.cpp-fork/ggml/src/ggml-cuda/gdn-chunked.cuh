@@ -1,5 +1,5 @@
 // Ported from Kmic-68/llama.cpp 77e05601d (MIT): "cuda: chunked gated delta net for prefill".
-// Adapted for this fork (p100-prefill, pf-gdn): the kernels also honour our GDN fusions
+// Adapted for this fork: the kernels also honour the fork's GDN fusions
 // (patches 23-25/27), so the chunked path can run under every fused entry point:
 //   - beta = sigmoid(x) folded in: beta_pre != nullptr -> beta is computed from beta_pre with the
 //     exact op_sigmoid expression and written to beta_sig (node-preserving, one writer per element)
@@ -68,13 +68,13 @@ struct gdn_ch_params {
     int64_t sq1, sq2, sq3, sv1, sv2, sv3, sb1, sb2, sb3;
     float scale; int64_t state_slot_stride; const int32_t * s_idx; int64_t s_row;
     bool keep;
-    // pf-gdn: our fusions (nullptr when not fused)
+    // the fork's fusions (nullptr when not fused)
     const float * beta_pre; float * beta_sig; float * gather_dst;
     // scratch
     float * KT; float * QT; float * Am; float * Pt; float * gx;
 };
 
-// pf-gdn: beta for (gb offset o); identical expression to op_sigmoid in unary.cu (and to the
+// beta for (gb offset o); identical expression to op_sigmoid in unary.cu (and to the
 // recurrence's folded prologue), so the folded SIGMOID node stays bit-identical.
 static __device__ __forceinline__ float gdn_ch_beta(const gdn_ch_params & p, const int64_t o) {
     return p.beta_pre != nullptr ? 1.0f / (1.0f + expf(-p.beta_pre[o])) : p.beta[o];
@@ -181,7 +181,7 @@ __global__ void __launch_bounds__(256, 2) gdn2_prep(const gdn_ch_params p) {
                 const int64_t o = (int64_t) seq * p.sb3 + (int64_t) (t0 + tid) * p.sb2 + (int64_t) h * p.sb1;
                 gv = p.g[o];
                 bv = gdn_ch_beta(p, o);
-                // pf-gdn: each (token < L, head) is visited by exactly one (chunk, k-head) block
+                // each (token < L, head) is visited by exactly one (chunk, k-head) block
                 if (p.beta_sig != nullptr) {
                     p.beta_sig[o] = bv;
                 }
@@ -189,7 +189,7 @@ __global__ void __launch_bounds__(256, 2) gdn2_prep(const gdn_ch_params p) {
             bs[tid] = bv;
             Gs[tid] = (double) gv;
         } else if (p.beta_sig != nullptr && c == p.nch - 1) {
-            // pf-gdn: the K-1 snapshot-tail tokens [L, n_tokens) run in gdn2_main's recurrence and
+            // the K-1 snapshot-tail tokens [L, n_tokens) run in gdn2_main's recurrence and
             // read p.beta (== beta_sig when folded); fill them here so that read is ordered after
             // this write and every element has exactly one reader-writer (safe even if in place).
             for (int t = p.L + (tid - 64); t < p.n_tokens; t += 192) {
@@ -276,7 +276,7 @@ __global__ void __launch_bounds__(256, 1) gdn2_main(const gdn_ch_params p) {
         const float4 b = ldg4(cs + j * 128 + 64 + 4 * ty);
         s[0][cc] = a.x; s[1][cc] = a.y; s[2][cc] = a.z; s[3][cc] = a.w;
         s[4][cc] = b.x; s[5][cc] = b.y; s[6][cc] = b.z; s[7][cc] = b.w;
-        // pf-gdn: folded GET_ROWS stays node-preserving; the thread that read these values is the
+        // folded GET_ROWS stays node-preserving; the thread that read these values is the
         // only writer, as in the recurrence (so gather_dst may alias the source)
         if (p.gather_dst != nullptr) {
             float * gd = p.gather_dst + (int64_t) (seq * p.H + h) * 16384 + j * 128;
@@ -616,7 +616,7 @@ __global__ void __launch_bounds__(256, 1) gdn2_main(const gdn_ch_params p) {
         }
         const int64_t gbo = (int64_t) seq * p.sb3 + (int64_t) t * p.sb2 + (int64_t) h * p.sb1;
         const float eg = expf(p.g[gbo]);
-        // pf-gdn: with the sigmoid folded in, p.beta is the SIGMOID dst, which gdn2_prep has already
+        // with the sigmoid folded in, p.beta is the SIGMOID dst, which gdn2_prep has already
         // filled for the tail tokens too (stream order), so this read is unchanged from Kmic.
         const float bt = p.beta[gbo];
         const float * vt = p.v + (int64_t) seq * p.sv3 + (int64_t) t * p.sv2 + (int64_t) h * p.sv1 + j0 + 4 * tx;

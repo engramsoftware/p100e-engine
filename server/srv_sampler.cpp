@@ -1,4 +1,4 @@
-// p100e-server sampler: port of the fork's common/sampling.cpp (98ab7e5, MIT) onto host logit rows. Kept line for
+// p100e-server sampler: port of the fork's common/sampling.cpp (MIT) onto host logit rows. Kept line for
 // line where it decides anything (chain construction, prefilter, grammar / reasoning-budget handling, rejection
 // resampling, sample-and-accept), so a request samples exactly as it does in llama-server; only the logits
 // source differs (a float row instead of llama_get_logits_ith; no backend sampling).

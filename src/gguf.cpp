@@ -15,6 +15,7 @@ extern char ** environ;
 
 #include <algorithm>
 #include <cstdint>
+#include <cstdio>
 #include <cstring>
 #include <stdexcept>
 
@@ -175,9 +176,71 @@ gguf_file::gguf_file(const std::string & path) {
         t.data = base_ + data_start + t.offset;
         index_[t.name] = i;
     }
+
+    // gguf-split: shard 1 of N names its siblings <stem>-0000k-of-0000N.gguf; their tensors join this file's
+    // table (data pointers into their own mappings). Shards 2..N (split.no > 0) open nothing themselves.
+    const int64_t n_split = get_int("split.count", 1), split_no = get_int("split.no", 0);
+    if (n_split > 1 && split_no == 0) {
+        char tag[32];
+        snprintf(tag, sizeof tag, "-%05d-of-%05d.gguf", 1, (int) n_split);
+        const size_t at = path.rfind(tag);
+        if (at == std::string::npos || at + strlen(tag) != path.size())
+            throw std::runtime_error("gguf: split file (split.count " + std::to_string(n_split) + ") whose name does not end in " + tag + ": " + path);
+        for (int k = 2; k <= (int) n_split; ++k) {
+            snprintf(tag, sizeof tag, "-%05d-of-%05d.gguf", k, (int) n_split);
+            const std::string sp = path.substr(0, at) + tag;
+            gguf_file * sh = new gguf_file(sp);
+            shards_.push_back(sh);
+            if (sh->get_int("split.no", -1) != k - 1 || sh->get_int("split.count", -1) != n_split) throw std::runtime_error("gguf: split shard " + sp + " has a different split.no / split.count");
+            for (const gguf_tensor & t : sh->tensors) {
+                if (index_.count(t.name)) throw std::runtime_error("gguf: tensor " + t.name + " in two split shards");
+                index_[t.name] = tensors.size();
+                tensors.push_back(t);
+            }
+        }
+        const int64_t want = get_int("split.tensors.count", (int64_t) tensors.size());
+        if (want != (int64_t) tensors.size())
+            throw std::runtime_error("gguf: split.tensors.count " + std::to_string(want) + " but the shards hold " + std::to_string(tensors.size()));
+    }
+}
+
+int gguf_file::attach(const std::string & path, const std::string & from, const std::string & to) {
+    gguf_file * sh = new gguf_file(path);
+    shards_.push_back(sh);
+    // shard_of() looks one level deep: a split donor's later shards would not be found by read_at / mapped
+    if (sh->n_shards() > 1) throw std::runtime_error("gguf: attach " + path + ": a split file cannot be attached (merge it first)");
+    int n = 0;
+    for (const gguf_tensor & t : sh->tensors) {
+        if (t.name.compare(0, from.size(), from) != 0) continue;
+        gguf_tensor c = t;
+        c.name = to + t.name.substr(from.size());
+        if (index_.count(c.name)) throw std::runtime_error("gguf: attach " + path + ": tensor " + c.name + " already in the model");
+        index_[c.name] = tensors.size();
+        tensors.push_back(c);
+        ++n;
+    }
+    return n;
+}
+
+bool gguf_file::mapped(const void * p) const { return own_mapped(p) || shard_of(p) != nullptr; }
+
+const gguf_file * gguf_file::shard_of(const void * p) const {
+    for (const gguf_file * s : shards_) if (s->own_mapped(p)) return s;
+    return nullptr;
+}
+
+const std::string & gguf_file::path_of(const void * p) const {
+    const gguf_file * s = own_mapped(p) ? nullptr : shard_of(p);
+    return s ? s->path_ : path_;
+}
+
+uint64_t gguf_file::offset_of(const void * p) const {
+    const gguf_file * s = own_mapped(p) ? nullptr : shard_of(p);
+    return s ? s->offset_of(p) : (uint64_t) ((const uint8_t *) p - base_);
 }
 
 gguf_file::~gguf_file() {
+    for (gguf_file * s : shards_) delete s;
 #ifdef _WIN32
     if (base_) UnmapViewOfFile(base_);
     if (mapping_) CloseHandle((HANDLE) mapping_);
@@ -222,6 +285,7 @@ static void read_handle(void * h, void * dst, uint64_t off, size_t n) {
 #endif
 
 void gguf_file::read_at(void * dst, const uint8_t * src, size_t n) const {
+    if (!own_mapped(src)) { if (const gguf_file * s = shard_of(src)) { s->read_at(dst, src, n); return; } }   // a split shard's tensor
     if (src < base_ || src + n > base_ + file_size) throw std::runtime_error("gguf: read_at outside the file");
     const uint64_t off = (uint64_t) (src - base_);
     if (!rfile_ || n == 0) { if (n) read_handle(file_, dst, off, n); return; }
@@ -257,6 +321,63 @@ void gguf_file::read_at(void * dst, const uint8_t * src, size_t n) const {
         const uint64_t s0 = std::max<uint64_t>(off, w0), s1 = std::min<uint64_t>(off + n, w1);
         memcpy((char *) dst + (s0 - off), aligned + (s0 - w0), (size_t) (s1 - s0));
     }
+}
+
+gguf_direct_reader::gguf_direct_reader(const std::string & path) {
+#ifdef _WIN32
+    HANDLE h = CreateFileA(path.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL | FILE_FLAG_NO_BUFFERING, nullptr);
+    h_ = h == INVALID_HANDLE_VALUE ? nullptr : (void *) h;
+#else
+    h_ = fd_handle(open(path.c_str(), O_RDONLY | O_CLOEXEC | O_DIRECT));
+#endif
+}
+
+gguf_direct_reader::~gguf_direct_reader() {
+#ifdef _WIN32
+    if (h_) CloseHandle((HANDLE) h_);
+#else
+    if (h_) close(fd_of(h_));
+#endif
+}
+
+bool gguf_direct_reader::read(void * dst, uint64_t off, size_t len, size_t need) {
+    if (!h_ || (off % ALIGN) || (len % ALIGN) || ((uintptr_t) dst % ALIGN)) return false;
+    char * d = (char *) dst;
+    size_t done = 0;
+    while (done < len) {
+#ifdef _WIN32
+        const DWORD chunk = (DWORD) std::min<size_t>(len - done, 64u << 20);   // a multiple of ALIGN
+        OVERLAPPED ov{};
+        const uint64_t pos = off + done;
+        ov.Offset = (DWORD) (pos & 0xffffffffu); ov.OffsetHigh = (DWORD) (pos >> 32);
+        DWORD got = 0;
+        if (!ReadFile((HANDLE) h_, d + done, chunk, &got, &ov)) break;   // ERROR_HANDLE_EOF past the end
+        if (got == 0) break;
+#else
+        const ssize_t got = pread(fd_of(h_), d + done, std::min<size_t>(len - done, 64u << 20), (off_t) (off + done));
+        if (got <= 0) break;
+#endif
+        done += (size_t) got;
+        if ((size_t) got % ALIGN) break;   // the short tail at EOF
+    }
+    return done >= need;
+}
+
+bool gguf_file::add_row_split(const std::string & merged, const std::string & a, const std::string & b, int64_t rows_b) {
+    const gguf_tensor * m = find(merged);
+    if (!m || find(a) || find(b)) return false;
+    if (m->ne[2] != 1 || m->ne[3] != 1 || rows_b <= 0 || rows_b >= m->ne[1] || m->nbytes % (uint64_t) m->ne[1] != 0)
+        throw std::runtime_error("gguf: cannot split " + merged + " into " + a + " / " + b);
+    const gguf_tensor mt = *m;   // (push_back below may move the table)
+    const uint64_t rb = mt.nbytes / (uint64_t) mt.ne[1];
+    const int64_t rows_a = mt.ne[1] - rows_b;
+    gguf_tensor ta = mt, tb = mt;
+    ta.view = tb.view = true;
+    ta.name = a; ta.ne[1] = rows_a; ta.nbytes = rb * (uint64_t) rows_a;
+    tb.name = b; tb.ne[1] = rows_b; tb.nbytes = rb * (uint64_t) rows_b; tb.offset = mt.offset + ta.nbytes; tb.data = mt.data + ta.nbytes;
+    index_[a] = tensors.size(); tensors.push_back(ta);
+    index_[b] = tensors.size(); tensors.push_back(tb);
+    return true;
 }
 
 const gguf_tensor * gguf_file::find(const std::string & name) const {
@@ -318,9 +439,12 @@ uint64_t gguf_file::meta_hash() const {
     return h;
 }
 
+// add_row_split views are skipped: they are derived from a merged entry that is hashed itself, and a process that opens
+// the file without splitting (p100e-fn-expert-server) must get the same hash as fn_model, which splits at load
 uint64_t gguf_file::tensor_table_hash() const {
     uint64_t h = kHashSeed;
     for (const gguf_tensor & t : tensors) {
+        if (t.view) continue;
         h = hash_str(h, t.name);
         h = hash_pod(h, t.type);
         h = hash_bytes(h, t.ne, sizeof t.ne);
@@ -334,7 +458,7 @@ uint64_t gguf_file::tensor_sample_hash() const {
     uint64_t h = kHashSeed;
     const uint64_t S = 4096;
     for (const gguf_tensor & t : tensors) {
-        if (!t.data || t.nbytes == 0) continue;
+        if (t.view || !t.data || t.nbytes == 0) continue;
         if (t.nbytes <= 3 * S) { h = hash_bytes(h, t.data, t.nbytes); continue; }
         h = hash_bytes(h, t.data, S);
         h = hash_bytes(h, t.data + (t.nbytes / 2 - S / 2), S);

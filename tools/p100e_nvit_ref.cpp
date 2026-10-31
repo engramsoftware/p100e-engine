@@ -10,6 +10,7 @@
 #include "llama.h"
 #include "ggml.h"
 #include "ggml-backend.h"
+#include "gguf.h"
 #include "mtmd.h"
 #include "mtmd-helper.h"
 
@@ -72,6 +73,7 @@ struct nvit_ref::impl {
     bool verbose = false;
     // capture state (eval callback)
     bool capturing = false;
+    int proj_dim = 0;   // clip.vision.projection_dim of the mmproj: the output row size (5120 27B, 2560 Flash-Next)
     std::set<std::string> names;
     nvit_ref_result * res = nullptr;
     std::string line;
@@ -148,6 +150,14 @@ nvit_ref::nvit_ref(const std::string & mmproj, const std::string & vocab_model, 
     cp.cb_eval_user_data = &I;
     I.ctx = mtmd_init_from_file(mmproj.c_str(), I.model, cp);
     if (!I.ctx) throw std::runtime_error("nvit_ref: cannot load the mmproj " + mmproj);
+    {
+        gguf_init_params gp = { /*no_alloc =*/ true, /*ctx =*/ nullptr };
+        if (gguf_context * g = gguf_init_from_file(mmproj.c_str(), gp)) {
+            const int64_t k = gguf_find_key(g, "clip.vision.projection_dim");
+            if (k >= 0) I.proj_dim = (int) gguf_get_val_u32(g, k);
+            gguf_free(g);
+        }
+    }
 }
 
 nvit_ref::~nvit_ref() {
@@ -191,8 +201,9 @@ void nvit_ref::encode(const std::string & bytes, int runs, const std::vector<std
         if (mtmd_encode_chunk(I.ctx, img) != 0) throw std::runtime_error("nvit_ref: mtmd_encode_chunk failed");
         out.encode_ms.push_back(std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count());
     }
-    // vocab-only loads leave n_embd 0: the projector width is the output row size
-    if (out.n_embd <= 0) out.n_embd = 5120;
+    // the projector width is the output row size (vocab-only loads leave the model's n_embd 0)
+    if (I.proj_dim > 0) out.n_embd = I.proj_dim;
+    if (out.n_embd <= 0) throw std::runtime_error("nvit_ref: unknown embedding width (no clip.vision.projection_dim)");
     const float * e = mtmd_get_output_embd(I.ctx);
     out.embd.assign(e, e + n * (size_t) out.n_embd);
     // capture run

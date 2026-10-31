@@ -1,0 +1,22 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  python-and-lint:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Check Python syntax and CLI help
+        run: |
+          python3 -m py_compile p100e.py
+          python3 p100e.py --help
+          python3 p100e.py start --help
+          python3 -m py_compile tests/server/fake_engine_test.py tests/gguf/gguf_hdr_check.py

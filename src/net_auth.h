@@ -2,7 +2,7 @@
 // dependencies: SHA-256 (FIPS 180-4) and HMAC-SHA256 (RFC 2104) live in net_auth.cpp.
 //
 // Key: the bytes of the file named by P100E_NET_KEY_FILE (trailing whitespace / newlines dropped, at least 16 bytes
-// left). Never printed. Unset: the links are not authenticated (as before); one warning line per process.
+// left). Never printed. Unset: the links are not authenticated; one warning line per process.
 //
 // Handshake (right after the TCP connect, both sides at once, the same on both links):
 //   each side sends   "P1NA" + a 32-byte random nonce

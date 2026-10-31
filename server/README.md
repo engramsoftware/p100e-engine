@@ -3,19 +3,32 @@
 The server keeps llama-server's HTTP API, templates, tokenizer, tool-call and reasoning parsing and sampling, and runs
 them on the p100e tensor-parallel engine with MTP, several chats at once, a prompt cache and image input.
 
+The Flash-Next engine (`engine_fn`) resumes a request from the deepest checkpoint inside the prefix it shares with
+any conversation its conversation cache keeps (`server/fn_conv_cache.h`). Checkpoints sit at the last 4 message
+starts, every 8192 rows and before the prompt's last row. The cache keeps up to 4 conversations
+(`--p100e-fn-conv-cache-n`) within a host-RAM budget (`--p100e-fn-conv-cache-mib`, default half the RAM free after
+load above the RAM reserve, at most 8192 MiB), least recently used evicted first. Attention KV is positional (one copy
+on the GPU), so before a request overwrites rows another kept conversation still needs, those rows are copied to host
+RAM, and they are copied back when that conversation returns. A new conversation borrows the longest checkpointed
+prefix of any kept one (a subagent with the same system prompt), and the borrowed-from conversation stays intact.
+Still one slot (`-np 1`). Prompts with images run without checkpoints (and park the kept conversations first).
+
+Inkling 2 Mini has its own server, `p100e-ink-server` (`server/ink_server.cpp`), with the same HTTP API on the text
+layer of upstream llama.cpp b12600 (included in `third_party/llama.cpp-b12600`). It is off by default; see
+"Inkling 2 Mini server" below.
+
 ## Build
 
 `build.cmd` / `build.sh` build it with everything else (`p100e-server`, one file: static libs, no extra DLLs beyond the
 CUDA runtime `p100e-run` already needs). `-DP100E_SERVER=OFF` skips it; `-DP100E_FORK_DIR=<path>` points at the fork
-(default `third_party/llama.cpp-fork`, included in this repository). If the fork is not found the server is skipped
-with a warning.
+(default `../llama.cpp-fork`, next to this repository). If the fork is not found the server is skipped with a warning.
 
-The server's "same behaviour as llama-server" only holds at the verified fork commit, which is the included copy. For
-an outside fork checkout, use `-DP100E_FORK_CHECK=ON`: `cmake/check_fork.cmake` then fails the configure, and again
-every build of the server (target `p100e_fork_check`), unless `git -C <fork> rev-parse HEAD` starts with
-`P100E_FORK_COMMIT` and `git status` shows no change under the fork paths the build compiles (modified, staged or
-untracked files under `CMakeLists.txt cmake ggml src include common vendor tools/server tools/mtmd licenses LICENSE`;
-ignored build trees do not count).
+The server's "same behaviour as llama-server" only holds at the verified fork commit: `cmake/check_fork.cmake` fails
+the configure, and again every build of the server (target `p100e_fork_check`), unless
+`git -C <fork> rev-parse HEAD` starts with `P100E_FORK_COMMIT` and `git status` shows no change under the fork paths
+the build compiles (modified, staged or untracked files under `CMakeLists.txt cmake ggml src include common vendor
+tools/server tools/mtmd licenses LICENSE`; ignored build trees do not count). For a deliberate fork change use
+`-DP100E_FORK_CHECK=OFF`.
 
 `p100e-server-fake` (`-DP100E_SERVER_FAKE=OFF` skips it) is the same server on a deterministic CPU fake of the engine
 (`tests/server/fake_engine.cpp`): slot loop, queue and MTP bookkeeping tests without a GPU. Never deploy it.
@@ -121,6 +134,11 @@ entry. Cached rows are reported as `cached_tokens`. A reused prefix was computed
 cold run of the same prompt, so greedy text may differ from the cold run within rounding. `P100E_FAKE_SEQS=3` runs the
 fake engine with 3 sequences and the cache.
 
+Disk tier (`--p100e-cache-dir DIR`, off by default; cap `--p100e-cache-disk-mb 65536`): an entry the host budget would
+drop is written to DIR instead (background thread), still matched by its keys and read back on a hit. Idle entries
+are written at shutdown and DIR is listed at startup (another model or other numerics are refused), so the cache
+survives restarts.
+
 Latency switches, read at start:
 
 | switch (default) | what it does |
@@ -130,7 +148,24 @@ Latency switches, read at start:
 | `P100E_CKPT_ROOM=1` | a checkpoint that finds no room recycles the least recently used one of any entry, or drops the LRU offloaded entry, instead of being skipped |
 | `P100E_TAKEOVER_TAIL=8192` | reuse inside an idle entry whose rows past the shared prefix are at most N: cut it in place instead of copying the prefix (0 = always copy) |
 | `--p100e-decode-share 0.5` / `P100E_DECODE_SHARE` | while a slot prefills, generating slots get this share of the wall time (0 = one step per chunk) |
-| `P100E_PROMPT_ORDER=srf` (`first` = old order) | the prompting slot with the fewest rows left runs the next chunk |
+| `P100E_PROMPT_ORDER=srf` (`first` = first come, first served) | the prompting slot with the fewest rows left runs the next chunk |
+| `priority` (body int, default 0, lower = more urgent; or header `X-Priority`) / `P100E_PRIORITY=0` ignores it | an urgent request is prefilled first, a freed slot goes to the most urgent waiting request (a running request is never preempted), and the decode share while a prompt reads is `P100E_DECODE_SHARE_HI` (0.8) when every generating slot is more urgent than the prefilling one, `P100E_DECODE_SHARE_LO` (0.2) when every one is less urgent |
+
+## Inkling 2 Mini server
+
+`p100e-ink-server` serves Inkling 2 Mini (text and images, optional MTP drafts) on two GPUs by default (`--ink-gpus`). It uses the text layer of llama.cpp
+b12600 (tokenizer, chat template, Inkling tool-call parser, sampling) from `third_party/llama.cpp-b12600`, compiled
+CPU-only into the program; the model itself runs on the p100e Inkling engine (`src/ink_model.cu`, `src/ink_vision.cu`).
+Both servers add llama.cpp targets with the same names, so build it in its own build folder. Windows:
+
+```
+set "CMAKE_ARGS=-DP100E_INK_SERVER=ON -DP100E_SERVER=OFF"
+set "BUILD_DIR=build-ink"
+build.cmd 60
+```
+
+Linux: `BUILD_DIR=build-ink CMAKE_ARGS="-DP100E_INK_SERVER=ON -DP100E_SERVER=OFF" ./build.sh 60`. Another b12600 tree
+can be used with `-DP100E_LLAMA_B12600_DIR=<path>`.
 
 ## Differences from llama-server
 
@@ -144,7 +179,7 @@ Latency switches, read at start:
 
 ```
 p100e-server -m model.gguf --host 127.0.0.1 --port 8080 -c 262144 -np 1 -ub 2048 --jinja ^
-    [--log-file ... --log-timestamps --log-prefix]
+    --chat-template-file tests/server/qwen38-claude-code.jinja [--log-file ... --log-timestamps --log-prefix]
 ```
 
 llama-server flags are parsed by the fork's own parser (`-c` = total context over `-np` slots). Backend flags

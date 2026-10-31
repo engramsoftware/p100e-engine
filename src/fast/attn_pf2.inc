@@ -3,17 +3,17 @@
 // attn_prefill_k restructured for short chunks at depth, per-(query, head) arithmetic EXACTLY as attn_prefill_k (same
 // 32-key tiles from key 0, same QK lane/dim partial sums and shuffle tree, same online-softmax warp reductions, same
 // sequential PV chain over the tile's keys, same expression text so nvcc contracts the same fmas): the result is bitwise
-// the old kernel's. What changes is how much of the GPU one chunk keeps busy:
-//   * RT row triplets per block (NR = 3 RT rows of the flattened (token, head) rows of one kv head): RT = 4 is the old
+// attn_prefill_k's. What changes is how much of the GPU one chunk keeps busy:
+//   * RT row triplets per block (NR = 3 RT rows of the flattened (token, head) rows of one kv head): RT = 4 is attn_prefill_k's
 //     block (2 tokens x 6 heads), RT = 2 one token (6 rows), RT = 1 half a token (3 rows). Rows are independent, so
 //     more blocks never change a row; a block just stops at the last key its own rows see (the extra masked tiles the
-//     old 2-token block ran for its first token add p = 0, fac = 1: a no-op).
+//     2-token block runs for its first token add p = 0, fac = 1: a no-op).
 //   * the tile stays in shared memory in its cache representation (f16 halves / q8_0 scales + int8; converted when used,
-//     the same single float conversion / multiply as before), 16 / 8.5 KB instead of 32 KB of floats: two or more
+//     the same single float conversion / multiply), 16 / 8.5 KB instead of 32 KB of floats: two or more
 //     blocks per SM.
 //   * the next tile's global loads are issued into registers before the current tile's compute (K of tile t+1 during
-//     softmax + PV of tile t, V of tile t during QK), so the loop no longer waits on memory twice per tile.
-// q4_0 caches use the old kernel.
+//     softmax + PV of tile t, V of tile t during QK), so the loop does not wait on memory twice per tile.
+// q4_0 caches use attn_prefill_k.
 template <uint32_t KT> constexpr int PF2_NCH() { return KT == KV_F16 ? 4 : 3; }   // 16-byte chunks per thread per tile
 
 template <uint32_t KT, int RT>

@@ -23,7 +23,7 @@ __device__ __forceinline__ unsigned long long global_ns() {
 // set) and returns; results are then invalid and the host aborts after the step (tp_model::check_ar). Once a timeout
 // was counted, later waits return at once, so the failing step finishes quickly instead of spinning per allreduce.
 __device__ __forceinline__ void p2p_wait_thread(const int * flag, const int seq) {
-    if ((int) ((unsigned) *((volatile const int *) flag) - (unsigned) seq) >= 0) return;   // arrived: one load, as before
+    if ((int) ((unsigned) *((volatile const int *) flag) - (unsigned) seq) >= 0) return;   // arrived: one load
     if (*((volatile const int *) (flag + 1)) != 0) return;
     const int ms = flag[P2P_FLAG_TIMEOUT_MS];
     const unsigned long long lim = (unsigned long long) (ms > 0 ? ms : 2000) * 1000000ull;

@@ -17,7 +17,9 @@ namespace p100e::fast {
 bool attn_decode2(const float * q, const kv_cache & c, float * out, int T, int p0, const int32_t * p0_dev, int Hq,
                   float scale, cudaStream_t s, const int32_t * pos_rows = nullptr);
 int attn_dec2_nsplit(int Hkv);   // fixed split-stream count of this device (P100E_DEC2_SPLIT overrides)
+// allocate the split scratch of (current device, stream s) now at its largest size (VRAM lock); false on failure
+bool attn_dec2_reserve(int Hq, int Hkv, cudaStream_t s);
 void attn_dec2_set_nsplit(int n);   // benchmarks only: override the split count (0 = default); never between graph captures
-bool attn_dec2_reload_env();       // re-read P100E_DEC2_LEAN; true if it changed (captured graphs must be dropped)
+bool attn_dec2_reload_env();       // re-read P100E_DEC2_LEAN / P100E_DEC2_H16; true if changed (captured graphs must be dropped)
 
 } // namespace p100e::fast

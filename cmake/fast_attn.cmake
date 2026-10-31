@@ -16,6 +16,9 @@ add_executable(p100e-fast-attn-fold-test tests/fast_attn_fold_test.cu)
 target_link_libraries(p100e-fast-attn-fold-test p100e_fast_attn p100e_core)
 add_executable(p100e-attn-dec-bench tests/attn_dec_bench.cu)
 target_link_libraries(p100e-attn-dec-bench p100e_fast_attn p100e_core)
+# P100E_DEC2_H16 (half-precision decode attention, modes 0 / 1 / 2): T-invariance, paged = contiguous, error vs mode 0
+add_executable(p100e-fast-dec2-h16-test tests/fast_dec2_h16_test.cu)
+target_link_libraries(p100e-fast-dec2-h16-test p100e_fast_attn p100e_core)
 add_executable(p100e-attn-pf-bench tests/attn_pf_bench.cu)
 target_link_libraries(p100e-attn-pf-bench p100e_fast_attn p100e_core)
 # the reference attention's long-context path and P100E_FN_ATTN_FAST vs the serial kernel

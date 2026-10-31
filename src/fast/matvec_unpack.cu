@@ -8,6 +8,9 @@
 #include "dequantize.cuh"   // third_party/ggml: dequantize_q3_K / q4_K / q6_K device functions
 #include "convert.cuh"
 #include "gguf.h"       // get_type_info
+#include "matvec_dec_q6x.cuh"   // q6x (P100E_Q6_REPACK): q6x_unpack / q6r3_from_vals
+#include "matvec_dec_q3x.cuh"   // q3x (P100E_MV_Q3_H16=2): q3x_unpack / q3r_from_codes
+#include "matvec_dec_q5x.cuh"   // q5x (P100E_MV_Q5K_H16=2): q5x_unpack / q5kr_from_codes
 
 #include <algorithm>
 #include <cstdint>
@@ -22,6 +25,12 @@ namespace p100e::fast {
 namespace {
 
 constexpr int UNPACK_THREADS = 256;
+// template id of the shared-memory unpack of q6x-repacked q6r3 rows (P100E_Q6_REPACK; not a packed_weight layout)
+constexpr int LAYOUT_Q6X_SMEM = 1000 + LAYOUT_Q6R3;
+// the same for q3x-repacked q3r rows (P100E_MV_Q3_H16=2)
+constexpr int LAYOUT_Q3X_SMEM = 1000 + LAYOUT_Q3R;
+// and for q5x-repacked q5kr rows (P100E_MV_Q5K_H16=2)
+constexpr int LAYOUT_Q5X_SMEM = 1000 + LAYOUT_Q5KR;
 
 // ---- packed row (smem) -> raw row (smem); inverse of each pack ----
 
@@ -245,8 +254,18 @@ __global__ void __launch_bounds__(UNPACK_THREADS) unpack_f16_kernel(const char *
         unpack_q4kr((const uint32_t *) A, (uint32_t *) B, nb);
         __syncthreads();
         for (int ib = tid / 32; ib < nb; ib += blockDim.x / 32) deq_q4_K_vec(B, ib, y + 256*ib, tid & 31);
-    } else if constexpr (LAYOUT == LAYOUT_Q3R) {
+    } else if constexpr (LAYOUT == LAYOUT_Q3R || LAYOUT == LAYOUT_Q3X_SMEM) {
         const int nb = n_in / 256;
+        if constexpr (LAYOUT == LAYOUT_Q3X_SMEM) {   // q3x -> q3r group records, in place
+            for (int G = tid; G < 8*nb; G += blockDim.x) {
+                uint32_t * g = (uint32_t *) (A + 12*G);
+                const uint32_t X[3] = {g[0], g[1], g[2]};
+                uint8_t c[32];
+                q3x_unpack(X, c);
+                q3r_from_codes(c, g[0], g[1], g[2]);
+            }
+            __syncthreads();
+        }
         unpack_q3r(A, B, nb);
         __syncthreads();
         for (int ib = tid / 64; ib < nb; ib += blockDim.x / 64) dequantize_q3_K(B, ib, y + 256*ib, tid & 63);
@@ -265,14 +284,41 @@ __global__ void __launch_bounds__(UNPACK_THREADS) unpack_f16_kernel(const char *
         unpack_iq3sr(A, B, nb);
         __syncthreads();
         for (int ib = tid / 32; ib < nb; ib += blockDim.x / 32) dequantize_iq3_s(B, ib, y + 256*ib, tid & 31);
-    } else if constexpr (LAYOUT == LAYOUT_Q5KR) {
+    } else if constexpr (LAYOUT == LAYOUT_Q5KR || LAYOUT == LAYOUT_Q5X_SMEM) {
         const int nb = n_in / 256;
+        if constexpr (LAYOUT == LAYOUT_Q5X_SMEM) {   // q5x -> q5kr group words, in place
+            for (int G = tid; G < 8*nb; G += blockDim.x) {
+                uint32_t * q = (uint32_t *) (A + 16*G);
+                uint32_t * h = (uint32_t *) (A + 128*nb + 4*G);
+                const uint32_t X[5] = {q[0], q[1], q[2], q[3], *h};
+                uint8_t c[32];
+                q5x_unpack(X, c);
+                uint32_t Q[4], H;
+                q5kr_from_codes(c, Q, H);
+                q[0] = Q[0]; q[1] = Q[1]; q[2] = Q[2]; q[3] = Q[3]; *h = H;
+            }
+            __syncthreads();
+        }
         for (int o = tid; o < 44*nb; o += blockDim.x) ((uint32_t *) B)[o] = q5kr_word((const uint32_t *) A, nb, o, false);
         __syncthreads();
         for (int ib = tid / 64; ib < nb; ib += blockDim.x / 64) dequantize_q5_K(B, ib, y + 256*ib, tid & 63);
-    } else if constexpr (LAYOUT == LAYOUT_Q6R2 || LAYOUT == LAYOUT_Q6R3) {
+    } else if constexpr (LAYOUT == LAYOUT_Q6R2 || LAYOUT == LAYOUT_Q6R3 || LAYOUT == LAYOUT_Q6X_SMEM) {
         const int nb = n_in / 256;
-        if constexpr (LAYOUT == LAYOUT_Q6R3) {   // q6r3 -> q6r2 qh records, in place
+        if constexpr (LAYOUT == LAYOUT_Q6X_SMEM) {   // q6x -> q6r3 group records, in place
+            for (int G = tid; G < 8*nb; G += blockDim.x) {
+                uint32_t * ql = (uint32_t *) (A + 16*G);
+                uint32_t * qh = (uint32_t *) (A + 128*nb + 8*G);
+                const uint32_t W[6] = {ql[0], ql[1], ql[2], ql[3], qh[0], qh[1]};
+                uint8_t v[32];
+                q6x_unpack(W, v);
+                uint32_t QL[4], QH[2];
+                q6r3_from_vals(v, QL, QH);
+                for (int k = 0; k < 4; ++k) ql[k] = QL[k];
+                qh[0] = QH[0]; qh[1] = QH[1];
+            }
+            __syncthreads();
+        }
+        if constexpr (LAYOUT == LAYOUT_Q6R3 || LAYOUT == LAYOUT_Q6X_SMEM) {   // q6r3 -> q6r2 qh records, in place
             for (int G = tid; G < 8*nb; G += blockDim.x) q6r3_qh_permute(A + 128*nb + 8*G, false);
             __syncthreads();
         }
@@ -370,7 +416,9 @@ __device__ __forceinline__ void kq_scale_min(const int j, const uint8_t * q, uin
 // elements 4w..4w+3 (low nibbles) and 4w+16..4w+19 (high nibbles) of the group as two 8-byte stores. The q4kr header
 // plane starts at byte 128*nb, q5kr's at 160*nb after its qh plane (one u32 per group, high bit of value v at bit
 // q5kr_pos(v)). Expressions of dequantize_q4_K / dequantize_q5_K.
-template <bool Q5>
+// X (Q5 only, P100E_MV_Q5K_H16=2): the qs / qh words hold the q5x order (matvec_dec_q5x.cuh); each lane converts its
+// group back to q5kr first (the same values, so the same halves).
+template <bool Q5, bool X = false>
 __global__ void __launch_bounds__(DIRECT_THREADS) kq_direct_k(const char * __restrict__ w, half * __restrict__ y,
                                                              const int nb, const int row_bytes, const int nsb) {
     const int gsb = blockIdx.x * 8 + (threadIdx.x >> 5);
@@ -381,7 +429,7 @@ __global__ void __launch_bounds__(DIRECT_THREADS) kq_direct_k(const char * __res
     const int g = lane >> 2;
     const int wi = lane & 3;
     const char * xr = w + (size_t) row * row_bytes;
-    const uint32_t q = *((const uint32_t *) (xr + 128 * sb + 4 * lane));
+    uint32_t q = *((const uint32_t *) (xr + 128 * sb + 4 * lane));
     const uint8_t * hdr = (const uint8_t *) (xr + (Q5 ? 160 : 128) * nb + 16 * sb);
     const half2 dm = *((const half2 *) hdr);
     const float dall = __low2half(dm);
@@ -391,6 +439,15 @@ __global__ void __launch_bounds__(DIRECT_THREADS) kq_direct_k(const char * __res
     const float d1 = dall * sc; const float m1 = dmin * m;
     uint32_t H = 0;
     if constexpr (Q5) H = *((const uint32_t *) (xr + 128 * nb + 32 * sb + 4 * g));
+    if constexpr (X) {
+        const uint32_t * qg = (const uint32_t *) (xr + 128 * sb + 16 * g);
+        const uint32_t Xw[5] = {qg[0], qg[1], qg[2], qg[3], H};
+        uint8_t c[32];
+        q5x_unpack(Xw, c);
+        uint32_t Q[4];
+        q5kr_from_codes(c, Q, H);
+        q = wi == 0 ? Q[0] : wi == 1 ? Q[1] : wi == 2 ? Q[2] : Q[3];
+    }
     union { half h[4]; uint2 u; } lo, hi;
 #pragma unroll
     for (int l = 0; l < 4; ++l) {
@@ -412,6 +469,8 @@ __global__ void __launch_bounds__(DIRECT_THREADS) kq_direct_k(const char * __res
 
 // Q3_K (q3r): the fork's q3r_to_f16 (same layout as p100e's q3r: q3r_qpos / q3r_hpos / q3r_slot_of). One thread per
 // 32-value group: 3 group words + 2 scale words + d, 32 halves out as four 16-byte stores. dequantize_q3_K's arithmetic.
+// X (P100E_MV_Q3_H16=2): the group words hold the q3x order (matvec_dec_q3x.cuh), converted back first: the same halves.
+template <bool X = false>
 __global__ void __launch_bounds__(DIRECT_THREADS) q3r_direct_k(const char * __restrict__ w, half * __restrict__ y,
                                                               const int nb, const int row_bytes, const int64_t ngroups) {
     const int64_t gt = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -421,7 +480,13 @@ __global__ void __launch_bounds__(DIRECT_THREADS) q3r_direct_k(const char * __re
     const int sb = t >> 3, g = t & 7;
     const char * xr = w + row * row_bytes;
     const uint32_t * gw = (const uint32_t *) xr + 3 * t;
-    const uint32_t A = gw[0], B = gw[1], H = gw[2];
+    uint32_t A = gw[0], B = gw[1], H = gw[2];
+    if constexpr (X) {
+        const uint32_t Xw[3] = {A, B, H};
+        uint8_t c[32];
+        q3x_unpack(Xw, c);
+        q3r_from_codes(c, A, B, H);
+    }
     const uint8_t * sc = (const uint8_t *) (xr + 96 * nb + 12 * sb);
     const float d_all = __half2float(*((const half *) (xr + 108 * nb + 2 * sb)));
     float dl[2];
@@ -537,7 +602,8 @@ __global__ void __launch_bounds__(DIRECT_THREADS) iq3r_direct_k(const char * __r
 
 // Q6_K (q6r2 / q6r3): the fork's q6r2_to_f16, one thread per 32-value group (16 ql bytes, 8 qh bytes as 32-bit loads);
 // q6r3 holds the group's hi2 bits at q6r3_pos (matvec_pack_body.inc). dequantize_q6_K's arithmetic (d*sc, times q - 32).
-template <bool R3>
+// X (P100E_Q6_REPACK): the q6r3 row holds the q6x bit order (matvec_dec_q6x.cuh): the same values, so the same halves.
+template <bool R3, bool X = false>
 __global__ void __launch_bounds__(DIRECT_THREADS) q6r_direct_k(const char * __restrict__ w, half * __restrict__ y,
                                                               const int nb, const int row_bytes, const int64_t ngroups) {
     const int64_t gt = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -554,13 +620,18 @@ __global__ void __launch_bounds__(DIRECT_THREADS) q6r_direct_k(const char * __re
     const float d = __half2float(*((const half *) (xr + 208 * nb + 2 * sb)));
     const float d0 = d * sc[0], d1 = d * sc[1];
     __align__(16) half out[32];
+    uint8_t xv[32];
+    if constexpr (X) {
+        const uint32_t W[6] = {QL[0], QL[1], QL[2], QL[3], QH[0], QH[1]};
+        q6x_unpack(W, xv);
+    }
 #pragma unroll
     for (int l = 0; l < 32; ++l) {
         const int b = l & 15;
         const int lo = (QL[b >> 2] >> (8 * (b & 3) + 4 * (l >> 4))) & 0xF;
         const int hi = R3 ? (QH[l >> 4] >> q6r3_pos(l & 15)) & 3
                           : (QH[l >> 4] >> (2 * (l & 15))) & 3;
-        const int v = (lo | (hi << 4)) - 32;
+        const int v = (X ? (int) xv[l] : (lo | (hi << 4))) - 32;
         out[l] = __float2half_rn((l < 16 ? d0 : d1) * v);
     }
     half * yr = y + (size_t) row * nb * 256 + 128 * n + 32 * t + 256 * sb;
@@ -595,13 +666,16 @@ bool launch_direct(const packed_weight & w, int64_t row0, int64_t nrows, half * 
             if (nsb > INT32_MAX) return false;
             if (w.layout == LAYOUT_Q4KR)
                 kq_direct_k<false><<<blocks_for(nsb, 8), DIRECT_THREADS, 0, s>>>(base, dst, nb, rbi, (int) nsb);
+            else if (kqh_tune.q5k == 2)   // q5x bytes
+                kq_direct_k<true, true><<<blocks_for(nsb, 8), DIRECT_THREADS, 0, s>>>(base, dst, nb, rbi, (int) nsb);
             else
                 kq_direct_k<true><<<blocks_for(nsb, 8), DIRECT_THREADS, 0, s>>>(base, dst, nb, rbi, (int) nsb);
         } return true;
         case LAYOUT_Q3R: {
             const int nb = (int) (w.n_in / 256);
             const int64_t ng = nrows * nb * 8;
-            q3r_direct_k<<<blocks_for(ng, DIRECT_THREADS), DIRECT_THREADS, 0, s>>>(base, dst, nb, rbi, ng);
+            if (kqh_tune.q3 == 2) q3r_direct_k<true><<<blocks_for(ng, DIRECT_THREADS), DIRECT_THREADS, 0, s>>>(base, dst, nb, rbi, ng);
+            else                  q3r_direct_k<<<blocks_for(ng, DIRECT_THREADS), DIRECT_THREADS, 0, s>>>(base, dst, nb, rbi, ng);
         } return true;
         case LAYOUT_Q2KR: {
             const int nb = (int) (w.n_in / 256);
@@ -625,6 +699,8 @@ bool launch_direct(const packed_weight & w, int64_t row0, int64_t nrows, half * 
             if (nrows > INT32_MAX) return false;
             if (w.layout == LAYOUT_Q6R2)
                 q6r_direct_k<false><<<blocks_for(ng, DIRECT_THREADS), DIRECT_THREADS, 0, s>>>(base, dst, nb, rbi, ng);
+            else if (mv_tune.q6x)
+                q6r_direct_k<true, true><<<blocks_for(ng, DIRECT_THREADS), DIRECT_THREADS, 0, s>>>(base, dst, nb, rbi, ng);
             else
                 q6r_direct_k<true><<<blocks_for(ng, DIRECT_THREADS), DIRECT_THREADS, 0, s>>>(base, dst, nb, rbi, ng);
         } return true;
@@ -659,7 +735,7 @@ void packed_to_f16(const packed_weight & w, int64_t row0, int64_t nrows, half * 
         if (e != cudaSuccess) throw std::runtime_error(std::string("fast::packed_to_f16 (iq2r): ") + cudaGetErrorString(e));
         return;
     }
-    if (impl == UNPACK_DIRECT && w.layout != LAYOUT_RAW && w.layout != LAYOUT_KQRAW && w.layout != LAYOUT_IQ1S && w.layout != LAYOUT_IQ1M && w.layout != LAYOUT_Q10 && w.layout != LAYOUT_Q20 && launch_direct(w, row0, nrows, dst, rb, s)) {
+    if (impl == UNPACK_DIRECT && w.layout != LAYOUT_RAW && w.layout != LAYOUT_KQRAW && w.layout != LAYOUT_IQ1S && w.layout != LAYOUT_IQ1M && w.layout != LAYOUT_Q10 && w.layout != LAYOUT_Q20 && w.layout != LAYOUT_IQ4NL && launch_direct(w, row0, nrows, dst, rb, s)) {
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) throw std::runtime_error(std::string("fast::packed_to_f16 (direct): ") + cudaGetErrorString(e));
         return;
@@ -669,6 +745,7 @@ void packed_to_f16(const packed_weight & w, int64_t row0, int64_t nrows, half * 
         case LAYOUT_KQRAW:
         case LAYOUT_Q10:
         case LAYOUT_Q20:
+        case LAYOUT_IQ4NL:
         case LAYOUT_IQ1S:   // untouched GGUF rows: ggml's converter
         case LAYOUT_IQ1M: {
             to_fp16_cuda_t to16 = ggml_get_to_fp16_cuda((ggml_type) w.type);
@@ -678,13 +755,22 @@ void packed_to_f16(const packed_weight & w, int64_t row0, int64_t nrows, half * 
         case LAYOUT_Q4R:  launch<LAYOUT_Q4R >(w, row0, nrows, dst, (int) rb, s); break;
         case LAYOUT_Q8R:  launch<LAYOUT_Q8R >(w, row0, nrows, dst, (int) rb, s); break;
         case LAYOUT_Q4KR: launch<LAYOUT_Q4KR>(w, row0, nrows, dst, (int) rb, s); break;
-        case LAYOUT_Q3R:  launch<LAYOUT_Q3R >(w, row0, nrows, dst, (int) rb, s); break;
+        case LAYOUT_Q3R:   // q3x bytes while P100E_MV_Q3_H16=2
+            if (kqh_tune.q3 == 2) launch<LAYOUT_Q3X_SMEM>(w, row0, nrows, dst, (int) rb, s);
+            else                  launch<LAYOUT_Q3R >(w, row0, nrows, dst, (int) rb, s);
+            break;
         case LAYOUT_Q2KR: launch<LAYOUT_Q2KR>(w, row0, nrows, dst, (int) rb, s); break;
         case LAYOUT_IQ3XXSR: launch<LAYOUT_IQ3XXSR>(w, row0, nrows, dst, (int) rb, s); break;
         case LAYOUT_IQ3SR: launch<LAYOUT_IQ3SR>(w, row0, nrows, dst, (int) rb, s); break;
         case LAYOUT_Q6R2: launch<LAYOUT_Q6R2>(w, row0, nrows, dst, (int) rb, s); break;
-        case LAYOUT_Q6R3: launch<LAYOUT_Q6R3>(w, row0, nrows, dst, (int) rb, s); break;
-        case LAYOUT_Q5KR: launch<LAYOUT_Q5KR>(w, row0, nrows, dst, (int) rb, s); break;
+        case LAYOUT_Q6R3:
+            if (mv_tune.q6x) launch<LAYOUT_Q6X_SMEM>(w, row0, nrows, dst, (int) rb, s);
+            else             launch<LAYOUT_Q6R3>(w, row0, nrows, dst, (int) rb, s);
+            break;
+        case LAYOUT_Q5KR:   // q5x bytes while P100E_MV_Q5K_H16=2
+            if (kqh_tune.q5k == 2) launch<LAYOUT_Q5X_SMEM>(w, row0, nrows, dst, (int) rb, s);
+            else                   launch<LAYOUT_Q5KR>(w, row0, nrows, dst, (int) rb, s);
+            break;
         default: throw std::runtime_error("fast::packed_to_f16: unknown layout " + std::to_string(w.layout));
     }
     const cudaError_t e = cudaGetLastError();

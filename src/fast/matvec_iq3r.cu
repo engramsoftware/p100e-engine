@@ -26,11 +26,12 @@ static __device__ __forceinline__ half2    iq3_u2h(uint32_t u) { return *((const
 // y = yd * sum_g d_g * (sum over the group of b*sign*a): the group sum is two fp16 partial sums (j = 0, 1), b <= 62 (<= 15 for
 // IQ3_S) and |a| <= 1 so no overflow; numerics differ from the generic f32 GEMV only by the a16 activation rounding and fp16
 // partial sums.
-template <bool S, int ncols_dst, int nwarps, int minb = 0>
-static __global__ void __launch_bounds__(WARP_SIZE*nwarps, minb > 0 ? minb : 4*(4/nwarps))
-mul_mat_vec_iq3r(
+// the body of one block (rows row0 .. row0 + IQ3_ROWS - 1); the plain kernel and the grouped one share it,
+// so a grouped column's bits equal the plain launch's
+template <bool S, int ncols_dst, int nwarps>
+static __device__ __forceinline__ void iq3r_body(
         const char * __restrict__ vx, const half2 * __restrict__ aq, const half2 * __restrict__ ads,
-        float * __restrict__ dst, const int ngroups, const int row_bytes,
+        float * __restrict__ dst, const int ngroups, const int row_bytes, const int row0,
         const int stride_col_aq, const int stride_col_ads, const int stride_col_dst) {
 #if defined(FP16_AVAILABLE)
     constexpr int NG = S ? 512 : 256;
@@ -38,7 +39,6 @@ mul_mat_vec_iq3r(
     __shared__ uint2    ssgn[16];
 
     const int nb       = ngroups/8;
-    const int row0     = blockIdx.x*IQ3_ROWS;
     const int tid      = threadIdx.x + threadIdx.y*WARP_SIZE;
     const int nthreads = WARP_SIZE*nwarps;
 
@@ -183,9 +183,32 @@ mul_mat_vec_iq3r(
         }
     }
 #else
-    GGML_UNUSED_VARS(vx, aq, ads, dst, ngroups, row_bytes, stride_col_aq, stride_col_ads, stride_col_dst);
+    GGML_UNUSED_VARS(vx, aq, ads, dst, ngroups, row_bytes, row0, stride_col_aq, stride_col_ads, stride_col_dst);
     NO_DEVICE_CODE;
 #endif // FP16_AVAILABLE
+}
+
+template <bool S, int ncols_dst, int nwarps, int minb = 0>
+static __global__ void __launch_bounds__(WARP_SIZE*nwarps, minb > 0 ? minb : 4*(4/nwarps))
+mul_mat_vec_iq3r(
+        const char * __restrict__ vx, const half2 * __restrict__ aq, const half2 * __restrict__ ads,
+        float * __restrict__ dst, const int ngroups, const int row_bytes,
+        const int stride_col_aq, const int stride_col_ads, const int stride_col_dst) {
+    iq3r_body<S, ncols_dst, nwarps>(vx, aq, ads, dst, ngroups, row_bytes, (int) blockIdx.x*IQ3_ROWS, stride_col_aq, stride_col_ads, stride_col_dst);
+}
+
+// grouped (MoE): blockIdx.y = group g of tab: weight tab[g].w on a16 columns tab[g].col .. + NC - 1 into dst columns
+// tab[g].out ..; blockIdx.x = row tile (grid-strided)
+template <bool S, int NC, int nwarps, int minb = 0>
+static __global__ void __launch_bounds__(WARP_SIZE*nwarps, minb > 0 ? minb : 4*(4/nwarps))
+mul_mat_vec_iq3r_grouped(
+        const mv_group * __restrict__ tab, const half2 * __restrict__ aq, const half2 * __restrict__ ads,
+        float * __restrict__ dst, const int ngroups, const int row_bytes,
+        const int stride_col_aq, const int stride_col_ads, const int stride_col_dst) {
+    const mv_group gr = tab[blockIdx.y];
+    iq3r_body<S, NC, nwarps>((const char *) gr.w, aq + (size_t) gr.col*stride_col_aq, ads + (size_t) gr.col*stride_col_ads,
+                             dst + (size_t) gr.out*stride_col_dst, ngroups, row_bytes, (int) blockIdx.x*IQ3_ROWS,
+                             stride_col_aq, stride_col_ads, stride_col_dst);
 }
 
 template <bool S, int ncols_dst>
@@ -215,6 +238,32 @@ static void iq3r_launch(const char * vx, const a16_args & a, int ncols, cudaStre
 }
 void launch_iq3r(bool s_variant, const char * vx, const a16_args & a, int ncols, cudaStream_t s) {
     if (s_variant) iq3r_launch<true>(vx, a, ncols, s); else iq3r_launch<false>(vx, a, ncols, s);
+}
+
+// grouped: the plain launch's geometry (nwarps from ngroups only, the same minb per NC), grid (nrows / 4, G)
+template <bool S, int NC>
+static void iq3r_grouped_n(const mv_group * tab, int G, const a16_args & a, cudaStream_t stream) {
+    const dim3 grid(a.nrows/IQ3_ROWS, G, 1);
+    const int sa = a.ngroups*16, sd = a.ngroups, so = a.nrows;
+    int nw = 2;
+    while (nw > 1 && a.ngroups < WARP_SIZE*nw) nw /= 2;
+    constexpr int mb2 = NC == 4 ? 5 : NC == 3 ? 6 : 0;
+    constexpr int mb1 = NC == 4 ? 8 : NC == 3 ? 12 : 0;
+    if (nw == 1) mul_mat_vec_iq3r_grouped<S, NC, 1, mb1><<<grid, dim3(WARP_SIZE, 1, 1), 0, stream>>>(tab, a.aq, a.ads, a.dst, a.ngroups, a.row_bytes, sa, sd, so);
+    else         mul_mat_vec_iq3r_grouped<S, NC, 2, mb2><<<grid, dim3(WARP_SIZE, 2, 1), 0, stream>>>(tab, a.aq, a.ads, a.dst, a.ngroups, a.row_bytes, sa, sd, so);
+}
+template <bool S>
+static void iq3r_grouped(const mv_group * tab, int G, const a16_args & a, int nc, cudaStream_t s) {
+    if (G <= 0) return;
+    switch (nc) {
+        case 1: iq3r_grouped_n<S, 1>(tab, G, a, s); break;
+        case 2: iq3r_grouped_n<S, 2>(tab, G, a, s); break;
+        case 3: iq3r_grouped_n<S, 3>(tab, G, a, s); break;
+        default: iq3r_grouped_n<S, 4>(tab, G, a, s); break;
+    }
+}
+void launch_iq3r_grouped_nc(bool s_variant, const mv_group * tab, int G, const a16_args & a, int nc, cudaStream_t s) {
+    if (s_variant) iq3r_grouped<true>(tab, G, a, nc, s); else iq3r_grouped<false>(tab, G, a, nc, s);
 }
 
 } // namespace p100e::fast

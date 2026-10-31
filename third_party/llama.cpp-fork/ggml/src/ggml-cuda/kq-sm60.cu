@@ -497,7 +497,7 @@ mul_mat_vec_q4kr(
             }
 
             // Same float expressions as kq_decode<Q4_K> + mul_mat_vec_kq (sc, m exact either way), so the compiler
-            // contracts them the same way (checked in SASS, see IMPL.md stage P2).
+            // contracts them the same way (checked in SASS).
             const float sc = scm.x;
             const float m  = scm.y;
             float scale_e, scale_o, bias;

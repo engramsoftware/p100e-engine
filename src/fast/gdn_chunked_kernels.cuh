@@ -1,4 +1,4 @@
-// p100e port : the fork's chunked gated delta net (the fork at 98ab7e5,
+// p100e port : the fork's chunked gated delta net (the bundled llama.cpp fork,
 // ggml/src/ggml-cuda/gdn-chunked.cuh, itself ported from Kmic-68/llama.cpp 77e05601d, MIT), copied verbatim except:
 //   - gdn_ch_params.g_is_decay: p100e's gdn_prep writes the decay exp(g) instead of the log gate g; with it set,
 //     G = log((double) decay) (the fork sums g in fp64 too) and the trailing recurrence uses the decay directly

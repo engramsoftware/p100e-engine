@@ -1,5 +1,5 @@
 // p100e-server: server_context / server_routes (declared in the fork's tools/server/server-context.h) on the p100e
-// engine. This file replaces the fork's server-context.cpp (98ab7e5, MIT): the route handlers (request parsing via
+// engine. This file replaces the fork's server-context.cpp (MIT): the route handlers (request parsing via
 // oaicompat_chat_params_parse / server_schema, response formatting via server-task.cpp, streaming) are the fork's code
 // with only the engine-specific parts changed; the slot loop is new and drives server/engine.h:
 //   prompt:   the task's tokens in n_ubatch chunks (one chunk per loop iteration, so cancel / other tasks are seen
@@ -35,6 +35,7 @@
 
 #include "engine.h"
 #include "server_opts.h"
+#include "prompt_pick.h"
 #include "srv_sampler.h"
 #include "live_status.h"
 #include "ngram_shadow.h"
@@ -51,6 +52,8 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstdlib>
+#include <deque>
+#include <stdexcept>
 #include <ctime>
 #include <exception>
 #include <filesystem>
@@ -68,6 +71,134 @@ constexpr int P100E_EXIT_ENGINE_FATAL = 3;
 // image_url.detail of every image of the request being handled on this HTTP thread, in file order (set by the chat
 // completions route right before handle_completions_impl, which takes it; the parse drops the field)
 static thread_local std::vector<std::string> p100e_tls_image_detail;
+
+// Request priority: body field `priority` (int, default 0, LOWER = more urgent) or header
+// X-Priority. It orders the prompt chunks (prompt_pick.h), picks the decode share while a prompt reads
+// (P100E_DECODE_SHARE_HI / _LO), and orders the tasks waiting for a free slot. A running request is never preempted.
+// P100E_PRIORITY=0 ignores the field entirely. The fork's server_task has no priority field, so it travels in a side
+// table keyed by task id, from the HTTP thread to the task loop (launch_slot_with_task takes it).
+static bool p100e_prio_on() {
+    static const bool v = !getenv("P100E_PRIORITY") || atoi(getenv("P100E_PRIORITY")) != 0;
+    return v;
+}
+static double p100e_share_env(const char * name, double def) {
+    double v = def;
+    if (const char * e = getenv(name)) v = atof(e);
+    return std::min(0.95, std::max(0.0, v));
+}
+static std::mutex p100e_prio_mx;
+static std::map<int, int> p100e_prio_by_task;   // only non-zero priorities
+static void p100e_prio_set(int id, int prio) {
+    if (prio == 0) return;
+    std::lock_guard<std::mutex> lk(p100e_prio_mx);
+    if (p100e_prio_by_task.size() > 4096) p100e_prio_by_task.erase(p100e_prio_by_task.begin());   // oldest ids
+    p100e_prio_by_task[id] = prio;
+}
+static int p100e_prio_get(int id) {
+    std::lock_guard<std::mutex> lk(p100e_prio_mx);
+    auto it = p100e_prio_by_task.find(id);
+    return it == p100e_prio_by_task.end() ? 0 : it->second;
+}
+static void p100e_prio_drop(int id) {
+    std::lock_guard<std::mutex> lk(p100e_prio_mx);
+    p100e_prio_by_task.erase(id);
+}
+static int p100e_prio_parse(const std::string & v) {
+    size_t i = 0;
+    if (i < v.size() && (v[i] == '-' || v[i] == '+')) ++i;
+    if (i >= v.size() || v.size() - i > 9) throw std::invalid_argument("priority must be an integer");
+    for (size_t k = i; k < v.size(); ++k) {
+        if (v[k] < '0' || v[k] > '9') throw std::invalid_argument("priority must be an integer");
+    }
+    return atoi(v.c_str());
+}
+// the request's priority: the body field wins over the header X-Priority; 0 when neither (or P100E_PRIORITY=0)
+static int p100e_request_priority(const server_http_req & req, const json & data) {
+    if (!p100e_prio_on()) return 0;
+    if (data.is_object() && data.contains("priority") && !data.at("priority").is_null()) {
+        const json & j = data.at("priority");
+        if (j.is_number_integer()) return (int) std::min<int64_t>(1000000, std::max<int64_t>(-1000000, j.get<int64_t>()));
+        if (j.is_string()) return p100e_prio_parse(j.get<std::string>());
+        throw std::invalid_argument("priority must be an integer");
+    }
+    for (const auto & kv : req.headers) {
+        std::string k = kv.first;
+        for (auto & c : k) c = (char) tolower((unsigned char) c);
+        if (k == "x-priority") {
+            std::string v = kv.second;
+            while (!v.empty() && (v.back() == ' ' || v.back() == '	')) v.pop_back();
+            size_t b = 0;
+            while (b < v.size() && (v[b] == ' ' || v[b] == '	')) ++b;
+            return p100e_prio_parse(v.substr(b));
+        }
+    }
+    return 0;
+}
+
+// Reading-speed pacing: body field `read_tps` (number >= 0, default 0 = off) or header
+// X-Read-Tps: the request is watched by a person reading at about this many tokens/s. While a prompt reads and every
+// generating slot has read_tps > 0, the decode share drops to what keeps each slot near read_tps * P100E_PACE_MARGIN
+// (default 1.5), never below P100E_PACE_MIN_SHARE (default 0.15) and never above the normal / priority share
+// (prompt_pick.h pace_share). Only the timing of chunks vs decode steps changes; tokens are never held back.
+// P100E_PACE=0 turns it off. Travels like the priority: side table keyed by task id.
+static bool p100e_pace_on() {
+    static const bool v = !getenv("P100E_PACE") || atoi(getenv("P100E_PACE")) != 0;
+    return v;
+}
+static double p100e_pace_env(const char * name, double def) {
+    double v = def;
+    if (const char * e = getenv(name)) v = atof(e);
+    return v;
+}
+static std::mutex p100e_pace_mx;
+static std::map<int, double> p100e_pace_by_task;   // only read_tps > 0
+static void p100e_pace_set(int id, double v) {
+    if (!(v > 0.0)) return;
+    std::lock_guard<std::mutex> lk(p100e_pace_mx);
+    if (p100e_pace_by_task.size() > 4096) p100e_pace_by_task.erase(p100e_pace_by_task.begin());
+    p100e_pace_by_task[id] = v;
+}
+static double p100e_pace_get(int id) {
+    std::lock_guard<std::mutex> lk(p100e_pace_mx);
+    auto it = p100e_pace_by_task.find(id);
+    return it == p100e_pace_by_task.end() ? 0.0 : it->second;
+}
+static void p100e_pace_drop(int id) {
+    std::lock_guard<std::mutex> lk(p100e_pace_mx);
+    p100e_pace_by_task.erase(id);
+}
+static double p100e_pace_parse(const std::string & v) {
+    char * end = nullptr;
+    const double d = strtod(v.c_str(), &end);
+    if (v.empty() || end != v.c_str() + v.size() || !std::isfinite(d) || d < 0.0) throw std::invalid_argument("read_tps must be a number >= 0");
+    return std::min(1000.0, d);
+}
+// the request's read_tps: the body field wins over the header X-Read-Tps; 0 when neither (or P100E_PACE=0)
+static double p100e_request_read_tps(const server_http_req & req, const json & data) {
+    if (!p100e_pace_on()) return 0.0;
+    if (data.is_object() && data.contains("read_tps") && !data.at("read_tps").is_null()) {
+        const json & j = data.at("read_tps");
+        if (j.is_number()) {
+            const double d = j.get<double>();
+            if (!std::isfinite(d) || d < 0.0) throw std::invalid_argument("read_tps must be a number >= 0");
+            return std::min(1000.0, d);
+        }
+        if (j.is_string()) return p100e_pace_parse(j.get<std::string>());
+        throw std::invalid_argument("read_tps must be a number >= 0");
+    }
+    for (const auto & kv : req.headers) {
+        std::string k = kv.first;
+        for (auto & c : k) c = (char) tolower((unsigned char) c);
+        if (k == "x-read-tps") {
+            std::string v = kv.second;
+            while (!v.empty() && (v.back() == ' ' || v.back() == '\t')) v.pop_back();
+            size_t b = 0;
+            while (b < v.size() && (v[b] == ' ' || v[b] == '\t')) ++b;
+            return p100e_pace_parse(v.substr(b));
+        }
+    }
+    return 0.0;
+}
 
 // per-position MTP draft counters (/metrics p100e:spec_drafted_posN_total / spec_accepted_posN_total), whole process
 constexpr int P100E_POS_N = 8;
@@ -105,7 +236,7 @@ static std::vector<std::string> p100e_image_details(const json & body) {
 
 // the same for a /v1/responses body (input[].content[] input_image parts carry "detail" beside "image_url"; the fork's
 // conversion to chat format drops it). Empty when the count differs from the converted body's image parts (then
-// every image gets the default cap, as before).
+// every image gets the default cap).
 static std::vector<std::string> p100e_responses_image_details(const json & body, const json & converted) {
     std::vector<std::string> out;
     if (!body.contains("input") || !body.at("input").is_array()) {
@@ -192,6 +323,63 @@ static std::string p100e_meta_arch(const llama_model * model) {
 // the vision encoder will be the p100e-native one (src/nvit, vision_opts::native = -1): P100E_NVIT not "0" and the
 // mmproj's projector is the one nvit implements. Decided before the engine loads, because the engine's KV pool keeps
 // the encoder's VRAM free: mtmd needs ~1 GB on one GPU, nvit ~30 MB per GPU plus scratch borrowed from the prefill ring.
+static void p100e_setenv_default(const char * k, const char * v) {
+    if (const char * cur = getenv(k); cur && *cur) return;
+#ifdef _WIN32
+    _putenv_s(k, v);
+#else
+    setenv(k, v, 0);
+#endif
+}
+
+static void p100e_apply_fn_defaults(bool has_mmproj) {
+    if (const char * e = getenv("P100E_FN_DEFAULTS"); e && *e && atoi(e) == 0) return;
+    static const std::pair<const char *, const char *> kDefaults[] = {
+        {"P100E_FN_CPU",                  "1"},
+        {"P100E_FN_CPU_PCIE",             "0"},
+        {"P100E_FN_CPU_PREFILL",          "1"},
+        {"P100E_FN_CPU_PREFILL_FEEDBACK", "1"},
+        {"P100E_FN_CPU_PIPE",             "1"},
+        {"P100E_FN_CPU_PF",               "2048"},
+        {"P100E_FN_LAYER_MAJOR",          "1"},
+        {"P100E_FN_LM_FFN",               "4096"},
+        {"P100E_FN_LM_FFN_STREAMS",       "3"},
+        {"P100E_FN_ADAPT",                "1"},
+        {"P100E_FN_ADAPT_Q4",             "1"},
+        {"P100E_FN_ATTN_FAST",            "1"},
+        {"P100E_FN_GRAPHS",               "1"},
+        {"P100E_FN_VRAM_LOCK",            "1"},
+        {"P100E_WARMUP",                  "1"},
+        {"P100E_FN_KV_VRAM_CELLS",        "8192"},
+        {"P100E_FN_PLE_ASYNC",            "1"},
+        {"P100E_FN_QSA_SPLIT",            "1"},
+        {"P100E_FN_KV_DEDUP",             "1"},
+        {"P100E_FN_AR_FLAG",              "1"},
+        {"P100E_FN_GROUP_REM",            "1"},
+        {"P100E_FN_KV_WIN_DELTA",         "1"},
+        {"P100E_FN_MTP_PF",               "1"},
+        {"P100E_FN_MTP_TAU",              "0.5"},
+        {"P100E_FN_MTP_ROWS",             "6"},
+        {"P100E_FN_CKPT_SHORT",           "1024"},
+        {"P100E_FN_SHORT_READ",           "64"},
+        {"P100E_MV_Q8_HC",                "1"},
+        {"P100E_MV_Q8_HCS",               "1"},
+        {"P100E_MV_Q8_HCS_TMIN",          "4"},
+        {"P100E_FN_HC_Q8N",               "1"},
+        {"P100E_FN_HC_TAIL",              "1"},
+        {"P100E_MV_KQ_MINB",              "6"},
+        {"P100E_FN_SPLIT_LAUNCH",         "1"},
+        {"P100E_FN_LEND",                 "1"},
+        {"P100E_FN_LOOKUP",               "1"},
+        {"P100E_FN_LOOKUP_MAX",           "5"},
+    };
+    for (const auto & kv : kDefaults) p100e_setenv_default(kv.first, kv.second);
+    if (has_mmproj) {
+        p100e_setenv_default("P100E_FN_NVIT_RESERVE_MB", "400");
+        p100e_setenv_default("P100E_NVIT_BORROW", "0");
+    }
+}
+
 static bool p100e_expect_native_vision(const std::string & mmproj) {
     const char * env = getenv("P100E_NVIT");
     if (env && atoi(env) == 0) return false;
@@ -258,7 +446,16 @@ struct server_slot {
     int mm_off = 0;           // tokens of mm[mm_next] fed already (text pieces are split at n_ubatch)
     std::vector<uint64_t> mm_keys;   // prompt-cache key per row of mm (vision mm_row_keys: image rows by image hash)
     int n_prompt_done = 0;    // prompt tokens (rows) fed to the engine
+    int prio = 0;             // request priority (lower = more urgent; always 0 with P100E_PRIORITY=0)
     int n_fed = 0;            // tokens in the engine state (prompt + accepted generated tokens)
+    double read_tps = 0.0;    // reading speed of whoever watches this stream (tokens/s; 0 = nobody / not paced)
+    // pace window (~2 s of wall time): tokens / wall time and tokens / decode-step time of the last full window
+    int64_t pace_t0 = 0;      // window start (0 = no window yet)
+    int32_t pace_n0 = 0;      // stats.n_gen at the window start
+    int64_t pace_dec_us = 0;  // decode-step time inside the window
+    double pace_actual = 0.0; // last window: tokens/s over wall time (0 = unknown)
+    double pace_decode = 0.0; // last window: tokens/s over decode-step time (0 = unknown)
+    bool pace_logged = false;
 
     srv_sampler_ptr smpl;
     p100e_ng::Shadow ng;                      // n-gram shadow telemetry (pure observation)
@@ -307,6 +504,9 @@ struct server_slot {
         mm_off = 0;
         mm_keys.clear();
         n_prompt_done = 0;
+        prio = 0;
+        read_tps = 0.0;
+        pace_t0 = 0; pace_n0 = 0; pace_dec_us = 0; pace_actual = 0.0; pace_decode = 0.0; pace_logged = false;
         n_fed = 0;
         sampled = LLAMA_TOKEN_NULL;
         drafts.clear();
@@ -486,6 +686,7 @@ struct server_slot {
         const double t_prompt_ms = st.t_prompt_ms();
         const double t_gen_ms    = st.t_gen_us() / 1e3;
         res["p100e"] = {
+            {"priority",         prio},
             {"n_prompt_done",    live ? n_prompt_done : prev.n_prompt_rows},   // prompt rows in the engine incl. cached
             {"n_ctx_used",       live ? n_fed : prev.n_fed},
             {"t_start_ms",       p100e_unix_ms(st.t_start)},
@@ -628,6 +829,13 @@ private:
             model_size = llama_model_size(model_tgt);
         }
 
+        // Flash-Next: every extra slot costs VRAM outside the byte plan, so without an explicit -np it serves one slot
+        // (the 3-slot default suits engine_tp)
+        if (!g_p100e_opts.np_explicit) {
+            const auto & o0 = g_p100e_opts;
+            const bool fn0 = o0.engine.empty() ? p100e_meta_arch(model_tgt) == "qwen4exp" : o0.engine == "fn";
+            if (fn0) params_base.n_parallel = 1;
+        }
         // per-slot context, as llama-server (non-unified KV): -c is the total over -np slots, 0 = the training context
         const int n_par = std::max(1, params_base.n_parallel);
         params_base.n_parallel = n_par;
@@ -640,6 +848,8 @@ private:
 
         const auto & o = g_p100e_opts;
         bool expect_native_vision = false;   // the KV pool was sized for the native vision encoder (see below)
+        bool engine_fn_on = false;
+        bool fn_native_vision = false;   // the Flash-Next byte plan kept room for nvit only
         if (o.no_engine) {
             SRV_WRN("%s", "--p100e-no-engine: text endpoints only, completions return an error\n");
         } else {
@@ -656,6 +866,8 @@ private:
             ep.cache_resident = o.cache_resident;
             ep.host_budget_mb = o.host_budget_mb;
             ep.ckpt_budget_mb = o.ckpt_budget_mb;
+            ep.cache_dir      = o.cache_dir;
+            ep.cache_disk_mb  = o.cache_disk_mb;
             if (o.pool_tokens != 0) {
                 ep.pool_tokens = o.pool_tokens;
             }
@@ -686,28 +898,83 @@ private:
             }
             const std::string arch_e = p100e_meta_arch(model_tgt);
             const bool use_fn = o.engine.empty() ? arch_e == "qwen4exp" : o.engine == "fn";
-            if (use_fn && n_par != 1) {
-                SRV_ERR("the Flash-Next engine serves one slot: run with -np 1 (got %d)\n", n_par);
+            engine_fn_on = use_fn;
+            if (use_fn) expect_native_vision = false;   // (the 128 MiB reserve is engine_tp's KV pool; fn plans its own)
+            // Flash-Next: -np N = N time-sliced engine sequences (docs/FN_MULTICHAT.md piece 3; -c is split per slot
+            // above). The engine refuses N > 1 with the pipeline and the remote expert tier.
+            if (use_fn && n_par > 1 && (!o.fn_pipe_nodes.empty() || !o.fn_rexp_listen.empty())) {
+                SRV_ERR("the Flash-Next engine serves one slot with %s: run with -np 1 (got %d)\n",
+                        !o.fn_pipe_nodes.empty() ? "the pipeline" : "the remote expert tier", n_par);
                 return false;
             }
             try {
                 const int64_t t0 = ggml_time_us();
                 if (use_fn) {
+                    p100e_apply_fn_defaults(!params_base.mmproj.path.empty() && params_base.mmproj_use_gpu);
                     p100e::engine_fn_params fp;
                     fp.model_path   = params_base.model.path;
                     fp.devices      = o.devices;
                     fp.n_ctx        = n_ctx_slot_v;
+                    fp.n_seq        = n_par;
                     fp.max_t        = o.fn_max_t > 0 ? o.fn_max_t : params_base.n_ubatch;
                     fp.hot_per_rank = o.fn_hot;
                     fp.mtp_k        = o.mtp_k;
+                    fp.lookup_max   = o.fn_lookup_max;
                     fp.pipe_nodes   = o.fn_pipe_nodes;
                     fp.pipe_layers  = o.fn_pipe_layers;
                     fp.rank_slots   = o.fn_slots;
+                    if (fp.rank_slots.empty() && !o.devices.empty()) fp.rank_slots.assign(o.devices.size(), -1);
+                    // "--p100e-fn-slots auto" (one value) = auto on every GPU
+                    if (fp.rank_slots.size() == 1 && fp.rank_slots[0] < 0 && o.devices.size() > 1) fp.rank_slots.assign(o.devices.size(), -1);
+                    fp.rexp_listen   = o.fn_rexp_listen;
+                    fp.rexp_max_t     = o.fn_rexp_max_t;
+                    fp.rexp_connect_s = o.fn_rexp_connect_s;
+                    fp.rexp_sum       = o.fn_rexp_sum;
+                    fp.cache          = ep.cache;
+                    fp.ckpt_tail      = ep.ckpt_tail;
+                    fp.split_tokens   = ep.split_tokens;
+                    fp.ckpt_budget_mb = ep.ckpt_budget_mb;
+                    fp.conv_cache_mb  = o.fn_conv_cache_mb;
+                    fp.conv_cache_n   = o.fn_conv_cache_n;
+                    // the vision encoder loads after the model on one GPU: the byte plan leaves it
+                    // room (mtmd: the mmproj weights + its compute buffers for the largest image; measured on the
+                    // P100s: 1114 MiB at load + 86..193 MiB after the first image for the 862 MiB F16 Flash-Next
+                    // mmproj). P100E_FN_VISION_RESERVE_MB overrides the estimate (file size + 448 MiB).
+                    // P100E_FN_FREE_MB: the free VRAM per GPU that auto slots (--p100e-fn-slots auto) leave after
+                    // everything (default 300 with auto slots, else none).
+                    // with the native encoder (nvit, now also for the Flash-Next mmproj) the weights stay
+                    // in host RAM and the activations borrow the prefetch arenas (engine_fn lend_scratch), so every GPU
+                    // keeps only nvit's permanent part (~15 MiB + cuBLAS; measured +29 MiB per GPU):
+                    // P100E_FN_NVIT_RESERVE_MB per GPU, default 64. If nvit then does not start, vision is turned off
+                    // below (mtmd would not fit this plan).
+                    if (!params_base.mmproj.path.empty() && params_base.mmproj_use_gpu) {
+                        fn_native_vision = p100e_expect_native_vision(params_base.mmproj.path);
+                        const int vdev = o.vision_device >= 0 ? o.vision_device : (o.devices.empty() ? -1 : o.devices.back());
+                        int64_t mb = 0;
+                        if (fn_native_vision) {
+                            mb = 64;
+                            if (const char * e = getenv("P100E_FN_NVIT_RESERVE_MB"); e && *e) mb = atoll(e);
+                        } else if (const char * e = getenv("P100E_FN_VISION_RESERVE_MB"); e && *e) mb = atoll(e);
+                        else {
+                            std::error_code ec;
+                            const auto sz = std::filesystem::file_size(params_base.mmproj.path, ec);
+                            mb = (ec ? 1024 : (int64_t) (sz >> 20)) + 448;
+                        }
+                        for (int d : o.devices) fp.vram_reserve_mb.push_back(fn_native_vision || d == vdev ? mb : 0);
+                    }
+                    bool any_auto = false;
+                    for (int s : o.fn_slots) any_auto = any_auto || s < 0;
+                    if (const char * e = getenv("P100E_FN_FREE_MB"); e && *e) fp.free_target_mb = atoll(e);
+                    else if (any_auto) fp.free_target_mb = 300;
                     eng = p100e::make_engine_fn(fp);
                 } else
                 eng = p100e::make_engine_tp(ep);
                 SRV_INF("engine: %s, loaded in %.1f s\n", eng->info().desc.c_str(), (ggml_time_us() - t0) / 1e6);
                 eng->print_mem("after load");
+                if (use_fn && eng->info().n_seq_max < n_par) {
+                    SRV_ERR("the Flash-Next engine opened %d sequences, -np asks for %d\n", eng->info().n_seq_max, n_par);
+                    return false;
+                }
                 if (n_params == 0) {
                     n_params   = eng->info().n_params;
                     model_size = eng->info().model_bytes;
@@ -755,11 +1022,21 @@ private:
                     SRV_WRN("vision: %s\n", w.c_str());
                 }
                 SRV_INF("vision: %s encoder\n", venc->native() ? "p100e-native (nvit, weights in host RAM)" : "mtmd");
-                if (expect_native_vision && !venc->native()) {
+                if (engine_fn_on && fn_native_vision && !venc->native()) {
+                    // the plan kept no room for mtmd (~1.3 GB on one GPU): images would run the GPU out
+                    // of memory mid-request, so vision is off and text keeps working (P100E_NVIT=0 plans for mtmd instead)
+                    SRV_WRN("%s", "vision: the native encoder did not start and the Flash-Next VRAM plan has no room for mtmd: "
+                                  "image input is OFF for this run (restart with P100E_NVIT=0 to plan for mtmd)\n");
+                    venc.reset();
+                } else if (engine_fn_on && !venc->native()) {   // mtmd (P100E_NVIT=0 or another tower)
+                    SRV_INF("%s", "vision: mtmd on the vision GPU; the Flash-Next byte plan reserved its VRAM "
+                                  "(P100E_FN_VISION_RESERVE_MB) and the warm-up runs it at the largest image\n");
+                }
+                if (venc && expect_native_vision && !venc->native()) {
                     SRV_WRN("%s", "vision: the native encoder did not start, mtmd runs instead, but the KV pool was sized "
                                   "for the native one (128 MiB reserve per GPU): large images may run out of VRAM\n");
                 }
-                if (eng) {
+                if (eng && venc) {   // (venc is null when vision was turned off above)
                     if (venc->n_embd() != eng->info().n_embd) {
                         SRV_ERR("vision: the mmproj's embedding width %d != the model's %d\n", venc->n_embd(), eng->info().n_embd);
                         return false;
@@ -776,6 +1053,36 @@ private:
                         });
                         SRV_INF("%s", "vision: native encoder borrows the prefill ring as scratch\n");
                     }
+                    // the Flash-Next plan kept only P100E_FN_NVIT_RESERVE_MB per GPU for nvit, so its
+                    // activations must fit the lent prefetch arenas at the image token cap; otherwise every image would
+                    // fail for lack of VRAM (lending off, no arenas, or arenas smaller than the encoder's scratch)
+                    if (engine_fn_on && fn_native_vision && venc->native()) {
+                        const size_t need = venc->native_scratch_bytes(venc->max_tokens());
+                        bool ok = eng->can_lend() && !(nb && atoi(nb) == 0);
+                        size_t got = 0;
+                        if (ok) {
+                            const auto lent = eng->lend_scratch();   // (before any forward: nothing to reclaim yet)
+                            ok = !lent.empty();
+                            for (const auto & s : lent) { got = got ? std::min(got, s.bytes) : s.bytes; ok = ok && s.bytes >= need; }
+                        }
+                        int64_t nvit_res_mb = 64;
+                        if (const char * e = getenv("P100E_FN_NVIT_RESERVE_MB"); e && *e) nvit_res_mb = atoll(e);
+                        const int64_t need_mb = (int64_t) ((need + (1ULL << 20) - 1) >> 20);
+                        if (!ok && nvit_res_mb >= need_mb + 48) {
+                            venc->set_scratch_source({});
+                            SRV_INF("vision: nvit uses own scratch (%lld MiB per GPU at %d image tokens, reserved %lld MiB via P100E_FN_NVIT_RESERVE_MB)\n",
+                                    (long long) need_mb, venc->max_tokens(), (long long) nvit_res_mb);
+                        } else if (!ok) {
+                            SRV_WRN("vision: nvit needs %zu MiB of scratch per GPU at %d image tokens but the Flash-Next engine "
+                                    "lends %zu MiB (P100E_FN_NVIT_LEND / P100E_NVIT_BORROW / prefetch arenas): image input is OFF "
+                                    "for this run (set P100E_FN_NVIT_RESERVE_MB=%lld + P100E_NVIT_BORROW=0 for own scratch, or P100E_NVIT=0 for mtmd)\n",
+                                    need >> 20, venc->max_tokens(), got >> 20, (long long) (need_mb + 64));
+                            venc.reset();
+                        } else {
+                            SRV_INF("vision: nvit scratch %zu MiB per GPU at %d image tokens fits the lent arenas (%zu MiB)\n",
+                                    need >> 20, venc->max_tokens(), got >> 20);
+                        }
+                    }
                     eng->print_mem("after the vision encoder");
                 }
             } catch (const std::exception & e) {
@@ -786,6 +1093,72 @@ private:
             SRV_ERR("%s", "--mmproj: this p100e-server build has no vision encoder (P100E_VISION off)\n");
             return false;
 #endif
+        }
+
+        // startup warm-up + VRAM lock (engine_fn: vram lock): every engine path once at
+        // its largest size before /health turns ok, so nothing allocates device memory while serving (engine.h warmup).
+        // The image at the token cap also runs the vision encoder at its largest grid (mtmd's compute buffers).
+        // P100E_WARMUP=0 or --no-warmup: off (no lock, lazy growth on demand).
+        // ON by default (with the fn VRAM lock); P100E_WARMUP=0 turns it off
+        if (eng && params_base.warmup && !(getenv("P100E_WARMUP") && atoi(getenv("P100E_WARMUP")) == 0)) {
+            const int64_t t0 = ggml_time_us();
+            p100e::engine::warmup_in wi;
+            {   // ordinary prose (never random ids: a saturated f16 prefill wire would be the warm-up's to undo)
+                const char * prose =
+                    "The lighthouse keeper climbed the spiral stairs every evening, counting the steps out of habit. "
+                    "From the lantern room he could see the harbour, the fishing boats coming home, and the long line "
+                    "of the coast fading into the dusk. He wrote the weather in his logbook: wind from the west, light "
+                    "rain, visibility good. Then he trimmed the wick, polished the lens, and waited for the dark. "
+                    "def area(r):\n    return 3.14159 * r * r\n\nfor i in range(10):\n    print(i, area(i))\n"
+                    "The sum of the first n odd numbers is n squared, which can be shown by induction on n. ";
+                const llama_tokens t = common_tokenize(vocab, prose, false, false);
+                wi.text.assign(t.begin(), t.end());
+            }
+#ifdef P100E_HAVE_VISION
+            if (venc && !(getenv("P100E_WARMUP_IMAGE") && atoi(getenv("P100E_WARMUP_IMAGE")) == 0)) {
+                try {   // one image at the token cap (a 24-bit BMP, 2048 x 1024 px: 64 x 32 = 2048 tokens at the cap)
+                    const int W = 2048, H = 1024;
+                    const int row = (W * 3 + 3) & ~3;
+                    std::string bmp(54 + (size_t) row * H, '\0');
+                    auto put32 = [&](size_t at, uint32_t v) { for (int i = 0; i < 4; ++i) bmp[at + i] = (char) ((v >> (8 * i)) & 255); };
+                    bmp[0] = 'B'; bmp[1] = 'M';
+                    put32(2, (uint32_t) bmp.size()); put32(10, 54); put32(14, 40); put32(18, W); put32(22, H);
+                    bmp[26] = 1; bmp[28] = 24; put32(34, (uint32_t) ((size_t) row * H));
+                    for (int y = 0; y < H; ++y)
+                        for (int x = 0; x < W; ++x) {
+                            char * px = &bmp[54 + (size_t) y * row + (size_t) x * 3];
+                            px[0] = (char) ((x * 7 + y * 3) & 255);
+                            px[1] = (char) ((x ^ y) & 255);
+                            px[2] = (char) (((x / 64) * 40 + (y / 64) * 25) & 255);
+                        }
+                    p100e::image_input in;
+                    in.bytes = std::move(bmp);
+                    in.max_tokens = venc->max_tokens();
+                    std::shared_ptr<const p100e::image_embd> e = venc->encode(in);
+                    p100e::prompt_piece q;
+                    q.embd   = std::shared_ptr<const float>(e, e->data.data());
+                    q.nx     = e->nx;
+                    q.ny     = e->ny;
+                    q.n_embd = e->n_embd;
+                    wi.image.push_back(q);
+                    SRV_INF("warm-up: image %dx%d = %d tokens encoded\n", e->nx, e->ny, e->n_tok());
+                } catch (const std::exception & ex) {
+                    SRV_WRN("warm-up: image encode failed (%s): the image path is not warmed\n", ex.what());
+                }
+            }
+#endif
+            try {
+                eng->warmup(wi);
+            } catch (const std::exception & ex) {
+                SRV_ERR("warm-up failed: %s\n", ex.what());
+                return false;
+            }
+#ifdef P100E_HAVE_VISION
+            if (venc) venc->cache_clear();   // the warm-up image is not a cache entry
+#endif
+            SRV_INF("warm-up: done in %.1f s\n", (ggml_time_us() - t0) / 1e6);
+        } else if (eng) {
+            for (const std::string & l : eng->vram_report()) SRV_INF("VRAM budget (no warm-up, not locked): %s\n", l.c_str());
         }
 
         SRV_INF("initializing slots, n_slots = %d, n_ctx_slot = %d, engine sequences = %d\n",
@@ -903,6 +1276,39 @@ private:
         int n = 0;
         for (const auto & s : slots) n += s.is_processing();
         return n;
+    }
+
+    // Tasks waiting for a free slot. With priorities on they wait here instead of in the fork's queue (whose
+    // pop_deferred_task takes the oldest): the most urgent priority goes first, the oldest within a priority. Never
+    // preempts a running request. P100E_PRIORITY=0: the fork's queue.
+    std::deque<server_task> prio_deferred;
+    std::mutex prio_def_mx;
+    void defer_task(server_task && task) {
+        if (!p100e_prio_on()) {
+            queue_tasks.defer(std::move(task));
+            return;
+        }
+        std::lock_guard<std::mutex> lk(prio_def_mx);
+        prio_deferred.push_back(std::move(task));
+    }
+    void pop_deferred(int slot_id) {
+        {
+            std::lock_guard<std::mutex> lk(prio_def_mx);
+            if (!prio_deferred.empty()) {
+                std::vector<int> pr, sl;
+                for (const auto & d : prio_deferred) { pr.push_back(p100e_prio_get(d.id)); sl.push_back(d.id_slot); }
+                const int i = p100e::deferred_pick(pr, sl, slot_id);
+                server_task t = std::move(prio_deferred[i]);
+                prio_deferred.erase(prio_deferred.begin() + i);
+                queue_tasks.post(std::move(t), true);
+                return;
+            }
+        }
+        queue_tasks.pop_deferred_task(slot_id);
+    }
+    size_t n_deferred() {
+        std::lock_guard<std::mutex> lk(prio_def_mx);
+        return queue_tasks.queue_tasks_deferred_size() + prio_deferred.size();
     }
 
     server_slot * get_slot_by_id(int id_slot) {
@@ -1061,10 +1467,14 @@ private:
         slot.mm_next = 0;
         slot.mm_off = 0;
         slot.mm_keys = std::move(mm_keys);
+        slot.prio = p100e_prio_get(task.id);
+        p100e_prio_drop(task.id);
+        slot.read_tps = p100e_pace_get(task.id);
+        p100e_pace_drop(task.id);
         slot.task = std::make_unique<const server_task>(std::move(task));
         slot.state = SLOT_STATE_STARTED;
 
-        SLT_INF(slot, "processing task, is_child = %d\n", slot.task->is_child());
+        SLT_INF(slot, "processing task, is_child = %d, priority = %d\n", slot.task->is_child(), slot.prio);
         return true;
     }
 
@@ -1097,7 +1507,7 @@ private:
         slot.seq = -1;
         const bool was_completion = slot.task && slot.task->need_sampling();
         slot.reset();
-        queue_tasks.pop_deferred_task(slot.id);
+        pop_deferred(slot.id);
         if (was_completion && g_p100e_opts.max_requests > 0 && ++n_completed >= g_p100e_opts.max_requests) {
             SRV_INF("--p100e-max-requests %d reached, terminating\n", g_p100e_opts.max_requests);
             queue_tasks.terminate();
@@ -1497,7 +1907,7 @@ private:
                     server_slot * slot = get_available_slot(task);
                     if (slot == nullptr) {
                         SRV_DBG("no slot is available, defer task, id_task = %d\n", task.id);
-                        queue_tasks.defer(std::move(task));
+                        defer_task(std::move(task));
                         break;
                     }
                     const int id_task = task.id;
@@ -1506,7 +1916,9 @@ private:
                         // the slot stays idle and release() never runs for it: hand the slot to the next queued task
                         // here, or the queue waits until some other request ends (the task may itself have been the
                         // one release() popped; with one engine sequence every concurrent request is queued)
-                        queue_tasks.pop_deferred_task(slot->id);
+                        p100e_prio_drop(id_task);
+                        p100e_pace_drop(id_task);
+                        pop_deferred(slot->id);
                         break;
                     }
                 } break;
@@ -1517,6 +1929,14 @@ private:
                 } break;
             case SERVER_TASK_TYPE_CANCEL:
                 {
+                    {   // a task still waiting for a slot (the fork's queue already dropped its own deferred copy)
+                        std::lock_guard<std::mutex> lk(prio_def_mx);
+                        for (auto it = prio_deferred.begin(); it != prio_deferred.end(); ++it) {
+                            if (it->id == task.id_target) { prio_deferred.erase(it); break; }
+                        }
+                    }
+                    p100e_prio_drop(task.id_target);
+                    p100e_pace_drop(task.id_target);
                     for (auto & slot : slots) {
                         if (slot.task && slot.task->id == task.id_target) {
                             SLT_INF(slot, "%s", "cancelled (client disconnected)\n");
@@ -1573,7 +1993,7 @@ private:
                     auto res = std::make_unique<server_task_result_metrics>();
                     res->id                  = task.id;
                     res->n_processing_slots  = n_processing_slots;
-                    res->n_tasks_deferred    = queue_tasks.queue_tasks_deferred_size();
+                    res->n_tasks_deferred    = n_deferred();
                     res->metrics             = metrics;
                     if (eng) {
                         std::lock_guard<std::mutex> lk(p100e_cache_metrics_mx);
@@ -1681,6 +2101,9 @@ private:
             slot.stats.update_prompt_last();
             slot.t_print_last = ggml_time_us();
             slot.n_gen_last = 0;
+            slot.pace_t0 = slot.t_print_last;   // first window starts at the first token
+            slot.pace_n0 = 1;
+            slot.pace_dec_us = 0;
         }
         slot.stats.update_gen_last();
 
@@ -1814,12 +2237,15 @@ private:
     }
 
     // one prompt chunk; the last one samples the first token
-    void prompt_step(server_slot & slot) {
+    void prompt_step(server_slot & slot, int call_rows = 0) {   // call_rows > 0: smaller call (twochat), a multiple of n_ubatch
         const int P = slot.prompt_rows();
         int n = 0;
         std::vector<p100e::prompt_piece> grp;
         if (slot.mm.empty()) {
-            n = std::min(eng->info().n_ubatch, P - slot.n_prompt_done);
+            // (n_prompt_call: a multiple of n_ubatch, so the calls stay on the ubatch grid from the reuse point)
+            const int U = call_rows > 0 ? call_rows
+                                        : eng->info().n_prompt_call > 0 ? eng->info().n_prompt_call : eng->info().n_ubatch;
+            n = std::min(U, P - slot.n_prompt_done);
         } else {
             grp = next_mm_group(slot, n);
         }
@@ -2030,6 +2456,11 @@ private:
         p100e_prom(t, "prompt_cache_offloaded", "Cached sequences in pinned host RAM.", (double) c.offloaded);
         p100e_prom(t, "prompt_cache_checkpoints", "Delta-net state checkpoints held.", (double) c.ckpts);
         p100e_prom(t, "prompt_cache_host_bytes", "Pinned host RAM of offloaded sequences and checkpoints.", (double) c.host_bytes);
+        p100e_prom(t, "prompt_cache_disk_entries", "Cached sequences on disk (--p100e-cache-dir).", (double) c.disk_entries);
+        p100e_prom(t, "prompt_cache_disk_bytes", "Bytes of the cached sequences on disk.", (double) c.disk_bytes);
+        p100e_prom(t, "prompt_cache_disk_spills_total", "Cached sequences written to disk instead of dropped.", (double) c.disk_spills, "counter");
+        p100e_prom(t, "prompt_cache_disk_hits_total", "Cached sequences read back from disk.", (double) c.disk_hits, "counter");
+        p100e_prom(t, "prompt_cache_disk_fails_total", "Failed disk-tier writes or reads.", (double) c.disk_fails, "counter");
         p100e_prom(t, "kv_pool_tokens", "KV pool positions (all sequences).", (double) c.pool_tokens);
         p100e_prom(t, "kv_pool_free_tokens", "Free KV pool positions.", (double) c.free_tokens);
         for (int i = 0; i < P100E_POS_N; ++i) {   // exact per-position MTP acceptance: accepted / drafted
@@ -2137,7 +2568,7 @@ private:
             sl.push_back(slot.to_json(vocab, true, can_speculate()));
         }
         p100e_live_publish(std::move(sl), n_idle, (int) slots.size() - n_idle,
-                           (int) queue_tasks.queue_tasks_deferred_size(), metrics, p100e_cache_text());
+                           (int) n_deferred(), metrics, p100e_cache_text());
     }
 
     static int ng_gate() {   // P100E_NGRAM_DRAFT: 0 = off (default), else the minimum suffix-match length (8 / 12 / 24)
@@ -2256,30 +2687,98 @@ private:
 
         // one prompt chunk (the first slot with a pending prompt), so cancels and new tasks are seen between chunks.
         // Decode share: while other slots generate, a chunk waits until they have had decode_share of the wall time
-        // since the previous chunk (at least one step), so a long prefill no longer drops them to one step per
+        // since the previous chunk (at least one step), so a long prefill does not drop them to one step per
         // 2048-row chunk (~0.5-3 t/s on the P100). Only the order of chunks and steps changes, never their content.
         bool generating = false;
         for (const auto & slot : slots) {
             generating = generating || slot.state == SLOT_STATE_GENERATING;
         }
-        // Which prompt: the one with the fewest rows left (P100E_PROMPT_ORDER=first: the lowest slot, the old order),
-        // so a short tool-result turn is not queued behind another chat's whole 50K-row prefill (live log task 6037:
-        // 73 rows took 41.9 s behind slot 0's 20.9K prompt).
-        if (!generating || (dec_since_chunk > 0 && dec_owed <= 0.0)) {
-            server_slot * ps = nullptr;
+        // Which prompt (server/prompt_pick.h): a short one (<= P100E_PROMPT_SHORT rows left, default 2048) first, the
+        // shortest; long ones take turns one chunk each (P100E_PROMPT_ORDER=first: the lowest slot, the plain order).
+        tune_refresh();
+        {   // twochat: remember when two slots were last busy together (P100E_CHUNK_RECENT_S)
+            int busy_n = 0;
+            for (const auto & slot : slots) {
+                busy_n += slot.state == SLOT_STATE_GENERATING || slot.state == SLOT_STATE_PROCESSING_PROMPT;
+            }
+            if (busy_n >= 2) t_multi_us = ggml_time_us();
+        }
+        server_slot * ps = nullptr;
+        p100e::chunk_go go = p100e::chunk_go::no;
+        {
+            std::vector<p100e::prompt_cand> cand;
+            std::vector<server_slot *> cslot;
             for (auto & slot : slots) {
                 if (slot.state != SLOT_STATE_PROCESSING_PROMPT) {
                     continue;
                 }
-                if (!ps || (prompt_srf() && slot.prompt_rows() - slot.n_prompt_done < ps->prompt_rows() - ps->n_prompt_done)) {
-                    ps = &slot;
+                cand.push_back({slot.id, slot.prompt_rows() - slot.n_prompt_done, slot.prio});
+                cslot.push_back(&slot);
+            }
+            const int pi = p100e::prompt_pick(cand, last_prompt_slot, prompt_short(), prompt_srf());
+            if (pi >= 0) {
+                // (twochat) a short waiting prompt skips the owed decode time; its debt is added below
+                go = p100e::prompt_run_now(generating, dec_since_chunk, dec_owed, cand[pi].rows_left,
+                                           cand[pi].id == last_prompt_slot, bypass_run, tune);
+                if (go != p100e::chunk_go::no) {
+                    ps = cslot[pi];
+                    last_prompt_slot = ps->id;
                 }
             }
-            if (ps) {
+        }
+        if (ps) {
+            {
+                // (twochat) the call size: n_prompt_call alone, tune.chunk_rows (a multiple of n_ubatch) while another
+                // slot generates or waits for its prompt (or did within P100E_CHUNK_RECENT_S)
+                bool busy_other = tune.recent_s > 0.0 && ggml_time_us() - t_multi_us < (int64_t) (tune.recent_s * 1e6);
+                for (const auto & o : slots) {
+                    busy_other = busy_other || (&o != ps && (o.state == SLOT_STATE_GENERATING || o.state == SLOT_STATE_PROCESSING_PROMPT));
+                }
+                const int full = eng->info().n_prompt_call > 0 ? eng->info().n_prompt_call : eng->info().n_ubatch;
+                const int call_rows = p100e::prompt_call_rows(full, eng->info().n_ubatch, tune, busy_other);
                 const int64_t t0 = ggml_time_us();
-                guarded(*ps, [&] { prompt_step(*ps); });
-                const double sh = decode_share();
-                dec_owed = generating && sh > 0.0 ? (ggml_time_us() - t0) / 1e6 * sh / (1.0 - sh) : 0.0;
+                guarded(*ps, [&] { prompt_step(*ps, call_rows < full ? call_rows : 0); });
+                double sh = tune.share >= 0.0 ? tune.share : decode_share();
+                if (generating && p100e_prio_on()) {   // urgent decoders keep more of the wall time, background ones less
+                    std::vector<int> gp;
+                    for (const auto & o : slots) {
+                        if (o.state == SLOT_STATE_GENERATING && &o != ps) gp.push_back(o.prio);
+                    }
+                    static const double hi0 = p100e_share_env("P100E_DECODE_SHARE_HI", 0.8);
+                    static const double lo0 = p100e_share_env("P100E_DECODE_SHARE_LO", 0.2);
+                    const double hi = tune.share_hi >= 0.0 ? tune.share_hi : hi0;
+                    const double lo = tune.share_lo >= 0.0 ? tune.share_lo : lo0;
+                    sh = p100e::prefill_decode_share(ps->prio, gp, sh, hi, lo);
+                }
+                if (generating && p100e_pace_on()) {   // reading-speed pacing: free the time a watched stream does not need
+                    static const double margin = std::max(1.0, p100e_pace_env("P100E_PACE_MARGIN", 1.5));
+                    static const double minsh  = std::min(0.95, std::max(0.0, p100e_pace_env("P100E_PACE_MIN_SHARE", 0.15)));
+                    std::vector<p100e::pace_slot> pg;
+                    std::vector<server_slot *> pgs;
+                    for (auto & o : slots) {
+                        if (o.state != SLOT_STATE_GENERATING) continue;
+                        pg.push_back({o.read_tps * margin, o.pace_decode, o.pace_actual});
+                        pgs.push_back(&o);
+                    }
+                    const double base = sh;
+                    sh = p100e::pace_share(base, minsh, pg);
+                    if (sh < base) {
+                        for (auto * o : pgs) {
+                            if (o->pace_logged) continue;
+                            o->pace_logged = true;
+                            SLT_INF(*o, "pacing: read_tps = %.1f, target = %.1f t/s, decode share %.2f -> %.2f (prompt slot %d)\n",
+                                    o->read_tps, o->read_tps * margin, base, sh, ps->id);
+                        }
+                    }
+                }
+                const double debt = generating && sh > 0.0 ? (ggml_time_us() - t0) / 1e6 * sh / (1.0 - sh) : 0.0;
+                if (go == p100e::chunk_go::bypass) {   // the chunk jumped the queue: its debt is carried on top of what was owed
+                    dec_owed += debt;
+                    ++bypass_run;
+                } else {
+                    dec_owed = debt;
+                    bypass_run = 0;
+                }
                 dec_since_chunk = 0;
             }
         }
@@ -2397,6 +2896,22 @@ private:
             guarded(slot, [&] { finish_step(slot, reqs[i], outs[i]); });
         }
         draft_step(gen);
+        {   // pace windows: tokens per wall second and per decode-step second, over ~2 s
+            const int64_t t_now = ggml_time_us();
+            for (auto * g : gen) {
+                if (g->pace_t0 == 0) continue;
+                g->pace_dec_us += t_now - t_dec0;
+                const int64_t wall = t_now - g->pace_t0;
+                if (wall >= 2000000) {
+                    const int32_t nt = g->stats.n_gen - g->pace_n0;
+                    g->pace_actual = 1e6 * nt / (double) wall;
+                    g->pace_decode = g->pace_dec_us > 0 ? 1e6 * nt / (double) g->pace_dec_us : 0.0;
+                    g->pace_t0 = t_now;
+                    g->pace_n0 = g->stats.n_gen;
+                    g->pace_dec_us = 0;
+                }
+            }
+        }
         dec_owed -= (ggml_time_us() - t_dec0) / 1e6;   // the step incl. its keep / draft work
         dec_since_chunk++;
     }
@@ -2404,6 +2919,62 @@ private:
     // decode-share state of update_slots (see there)
     double dec_owed = 0.0;
     int dec_since_chunk = 1;
+    int last_prompt_slot = -1;   // slot of the previous prompt chunk (round robin between long prompts)
+    int bypass_run = 0;          // consecutive short-prompt bypass chunks (twochat)
+    int64_t t_multi_us = 0;      // last time two slots were busy together (twochat, P100E_CHUNK_RECENT_S)
+    // twochat tuning (server/prompt_pick.h twochat_tune): startup values from --p100e-* / env, then the tuning file
+    p100e::twochat_tune tune0, tune;
+    bool tune_init = false;
+    int64_t tune_t_us = 0;
+    int64_t tune_stamp = 0;      // hash of the tuning file text last applied (0 = none)
+    void tune_refresh() {
+        if (!tune_init) {
+            tune_init = true;
+            const auto & o = g_p100e_opts;
+            tune0.adapt = o.adapt_chunk;
+            tune0.chunk_rows = o.chunk_rows;
+            tune0.recent_s = o.chunk_recent_s;
+            tune0.bypass = o.short_bypass;
+            tune0.bypass_rows = o.bypass_rows;
+            tune0.bypass_max = o.bypass_max;
+            // env switches override the flags (like P100E_DECODE_SHARE)
+            auto envd = [](const char * n, double & v) { if (const char * e = getenv(n)) if (*e) v = atof(e); };
+            double d;
+            d = tune0.adapt;        envd("P100E_ADAPT_CHUNK", d);        tune0.adapt = d != 0;
+            d = tune0.chunk_rows;   envd("P100E_ADAPT_CHUNK_ROWS", d);   tune0.chunk_rows = (int) d;
+            envd("P100E_CHUNK_RECENT_S", tune0.recent_s);
+            d = tune0.bypass;       envd("P100E_SHORT_BYPASS", d);       tune0.bypass = d != 0;
+            d = tune0.bypass_rows;  envd("P100E_SHORT_BYPASS_ROWS", d);  tune0.bypass_rows = (int) d;
+            d = tune0.bypass_max;   envd("P100E_SHORT_BYPASS_MAX", d);   tune0.bypass_max = (int) d;
+            tune = tune0;
+            const char * f = getenv("P100E_TWOCHAT_FILE");
+            SRV_INF("twochat: adaptive chunk %s (%d rows while another slot is busy), short bypass %s (<= %d rows, max %d in a row)%s%s\n",
+                    tune.adapt ? "on" : "off", tune.chunk_rows, tune.bypass ? "on" : "off", tune.bypass_rows, tune.bypass_max,
+                    f && *f ? ", live file " : "", f && *f ? f : "");
+        }
+        static const char * file = getenv("P100E_TWOCHAT_FILE");
+        if (!file || !*file) return;
+        const int64_t now = ggml_time_us();
+        if (now - tune_t_us < 1000000) return;
+        tune_t_us = now;
+        std::ifstream in(file, std::ios::binary);
+        if (!in) return;   // no file: keep what is in force
+        std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+        const int64_t stamp = (int64_t) (std::hash<std::string>()(text) | 1);
+        if (stamp == tune_stamp) return;
+        tune_stamp = stamp;
+        tune = tune0;   // a key removed from the file goes back to its startup value
+        const int n = p100e::twochat_parse(text, tune);
+        SRV_INF("twochat: live file %s: %d key(s): adapt %d chunk_rows %d recent_s %.1f bypass %d bypass_rows %d bypass_max %d share %.2f hi %.2f lo %.2f (<0: startup value)\n",
+                file, n, (int) tune.adapt, tune.chunk_rows, tune.recent_s, (int) tune.bypass, tune.bypass_rows, tune.bypass_max,
+                tune.share, tune.share_hi, tune.share_lo);
+    }
+    // rows left at or under which a prompt counts as short and goes first (P100E_PROMPT_SHORT; 0 = shortest-first
+    // for every prompt, the plain order)
+    static int prompt_short() {
+        static const int v = getenv("P100E_PROMPT_SHORT") ? atoi(getenv("P100E_PROMPT_SHORT")) : 2048;
+        return v;
+    }
     static bool prompt_srf() {
         static const bool srf = !getenv("P100E_PROMPT_ORDER") || strcmp(getenv("P100E_PROMPT_ORDER"), "first") != 0;
         return srf;
@@ -2649,6 +3220,8 @@ std::unique_ptr<server_res_generator> server_routes::handle_completions_impl(
             task.params.message_spans = task.tokens.find_message_spans(delimiters);
 
             task.id_slot = json_value(data, "id_slot", -1);
+            p100e_prio_set(task.id, p100e_request_priority(req, data));
+            p100e_pace_set(task.id, p100e_request_read_tps(req, data));
             sse_ping_interval = task.params.sse_ping_interval;
 
             task.params.res_type          = res_type;
@@ -3194,6 +3767,7 @@ void server_routes::init_routes() {
             meta->chat_params,
             files);
         p100e_tls_image_detail = std::move(detail);
+        if (body.contains("priority")) body_parsed["priority"] = body.at("priority");   // the parse may drop it
         if (p100e_ng::enabled()) {   // request class hint for the n-gram shadow log: tools / last message role
             std::string h;
             if (body.contains("tools") && body.at("tools").is_array() && !body.at("tools").empty()) h += "tools" + std::to_string(body.at("tools").size()) + ",";

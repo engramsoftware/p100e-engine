@@ -452,7 +452,7 @@ static void convert_unary_cuda(const void * vx, dst_t * y,
 
 // Ported from Kmic-68/llama.cpp f4e276a20 (MIT) (upstream ggml-org/llama.cpp #29155, in Kmic's base f46bc30cb;
 // it replaced Kmic's own 17455ce35). Same per-element ggml_cuda_cast as convert_unary, four elements per thread:
-// bit-identical output. pf-gemm: only with GGML_PF_VCVT=1 (default off: the strided kernel, as before).
+// bit-identical output. pf-gemm: only with GGML_PF_VCVT=1 (default off: the strided kernel).
 template <typename T> struct alignas(sizeof(T)*4) cvt_vec4 { T v[4]; };
 
 // four elements per thread, so a warp moves 512B (RDNA) / 1k (CDNA) per load

@@ -7,9 +7,9 @@
 //   GGML_CUDA_GDN_CHUNKED=0  (or unset) the shipped recurrence
 //   GGML_CUDA_GDN_REF=1      sequential recurrence with an fp64 state: an accuracy reference only
 //
-// pf-gdn adaptations (this fork):
+// Adaptations (this fork):
 //   - default is 0 here (Kmic: 1): with no env set the shipped recurrence runs, untouched
-//   - the args carry our fusions (beta sigmoid fold, state GET_ROWS fold); see gdn-chunked.cuh
+//   - the args carry the fork's fusions (beta sigmoid fold, state GET_ROWS fold); see gdn-chunked.cuh
 //   - float4 alignment is checked before taking the chunked path (falls back to the recurrence)
 //   - GGML_PF_GDN_LOG=1 logs the path chosen for the first 64 calls (ours; for model-level checks)
 #include "common.cuh"
@@ -48,7 +48,7 @@ static __global__ void gdn_ref_f64(const ggml_cuda_gdn_alt_args p) {
     for (int i = 0; i < 128; i++) {
         s[i] = cs[j * 128 + i];
     }
-    // pf-gdn: folded GET_ROWS stays node-preserving (owning thread writes what it read)
+    // folded GET_ROWS stays node-preserving (owning thread writes what it read)
     if (p.gather_dst != nullptr) {
         float * gd = p.gather_dst + (seq * p.H + h) * 16384 + j * 128;
         for (int i = 0; i < 128; i++) {
@@ -83,7 +83,7 @@ static __global__ void gdn_ref_f64(const ggml_cuda_gdn_alt_args p) {
     }
 }
 
-// pf-gdn: the reference kernel reads beta from p.beta; with the sigmoid folded in, fill the
+// the reference kernel reads beta from p.beta; with the sigmoid folded in, fill the
 // SIGMOID dst first (same expression as op_sigmoid) in its own launch.
 static __global__ void gdn_ref_beta_sigmoid(const float * pre, float * out, const int64_t n) {
     const int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x;
@@ -124,7 +124,7 @@ bool ggml_cuda_gdn_alt(ggml_backend_cuda_context & ctx, const ggml_cuda_gdn_alt_
         path = "ref-f64";
     } else {
         // Kmic's gate: chunked only with >= one full chunk left after the K-1 snapshot tail.
-        // pf-gdn: plus the layout assumptions of the float4 loads (true for the model's views).
+        // plus the layout assumptions of the float4 loads (true for the model's views).
         const bool layout_ok =
             a.H % a.neqk1 == 0 &&
             a.sq1 % 4 == 0 && a.sq2 % 4 == 0 && a.sq3 % 4 == 0 &&

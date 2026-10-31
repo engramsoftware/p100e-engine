@@ -15,6 +15,7 @@ if(Python3_Interpreter_FOUND)
         COMMAND ${Python3_EXECUTABLE} -I ${CMAKE_CURRENT_SOURCE_DIR}/tools/sass/fold_bankfix.py --check
         COMMAND ${CMAKE_COMMAND} -E touch ${P100E_FOLD_SASS_STAMP}
         DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/src/fast/gemm.cu ${CMAKE_CURRENT_SOURCE_DIR}/src/fast/gemm_sass_fold8.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/fast/gemm_sass_fold8o16.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/tools/sass/fold_bankfix.py
         COMMENT "fold_bankfix.py --check: is the bank-fixed SASS header built from the current fold kernel?"
         VERBATIM)
@@ -31,6 +32,10 @@ target_link_libraries(p100e-fast-gemm-test p100e_fast_gemm)
 # the bank-fixed sm_60 cubins of the fold kernel vs the compiled kernel (exactness, time)
 add_executable(p100e-fast-sass-test tests/fast_sass_test.cu)
 target_link_libraries(p100e-fast-sass-test p100e_fast_gemm)
+# every Qwen3.8-27B TP=2 fold GEMM shape at T 128..2048, each fold_opts::sass arm (f32 and out16
+# cubins) against the compiled kernel: bitwise compare + time (single launch and the serving 4-chunk-stream pattern)
+add_executable(p100e-fast-gemm-shapes-bench tests/fast_gemm_shapes_bench.cu)
+target_link_libraries(p100e-fast-gemm-shapes-bench p100e_fast_gemm)
 # the f16 wire's saturation guard (out16 + sat at +-65504 / 65520) and fast::abs_max (wire statistics)
 add_executable(p100e-fast-wire-test tests/fast_wire_test.cu)
 target_link_libraries(p100e-fast-wire-test p100e_fast_gemm)

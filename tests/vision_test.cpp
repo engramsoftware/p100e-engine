@@ -119,7 +119,7 @@ static void test_env() {
     check(!getenv("GGML_CUDA_P2P") && !os_has("GGML_CUDA_P2P"), "GGML_CUDA_P2P removed (CRT and OS block)");
     check(!getenv("GGML_P100_CUDA_GRAPHS") && !getenv("GGML_CUDA_FA_GEMM") && !getenv("ggml_cuda_fa_gemm"),
           "other inherited GGML_* removed (any case)");
-    check(env_or("GGML_CUDA_GEMM_FOLD") == "2", "GGML_CUDA_GEMM_FOLD pinned to 2 (was 0)");
+    check(env_or("GGML_CUDA_GEMM_FOLD") == "2", "GGML_CUDA_GEMM_FOLD pinned to 2");
     check(env_or("P100E_UNRELATED") == "x", "non-GGML variables untouched");
     log = vision_pin_ggml_env(true);
     check(log.empty(), "second call: nothing to change");

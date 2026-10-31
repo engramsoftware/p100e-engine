@@ -1,4 +1,4 @@
-// nvit CPU preprocessing: a line-by-line port of the fork's (98ab7e5) mtmd image path for qwen3vl_merger, so the
+// nvit CPU preprocessing: a line-by-line port of the fork's mtmd image path for qwen3vl_merger, so the
 // planar f32 image equals clip's inp_raw bit for bit:
 //   mtmd-helper.cpp  mtmd_helper_bitmap_init_from_buf  -> stbi_load_from_memory(..., 3)
 //   mtmd-image.cpp   mtmd_image_preprocessor_dyn_size::preprocess -> calc_size_preserved_ratio (align 32,

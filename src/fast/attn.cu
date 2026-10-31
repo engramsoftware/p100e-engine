@@ -2,6 +2,7 @@
 #include "fast/attn_dec2.cuh"
 #include "fast/kv_q8.cuh"
 #include "fast/kv_page.cuh"
+#include "vram_guard.h"
 
 #include <cuda_fp16.h>
 #include <algorithm>
@@ -599,7 +600,8 @@ static bool attn_scratch(const kv_cache & c, Scratch *& out) {
         if (sc.acc) cudaFree(sc.acc);
         if (sc.ml) cudaFree(sc.ml);
         sc.acc = sc.ml = nullptr; sc.cap_acc = sc.cap_ml = 0;
-        if (cudaMalloc(&sc.acc, a * sizeof(float)) != cudaSuccess || cudaMalloc(&sc.ml, m * sizeof(float)) != cudaSuccess) {
+        if (p100e::vram::dev_malloc(&sc.acc, a * sizeof(float), "decode attention scratch (v1 acc)") != cudaSuccess ||
+            p100e::vram::dev_malloc(&sc.ml, m * sizeof(float), "decode attention scratch (v1 ml)") != cudaSuccess) {
             cudaGetLastError();
             fprintf(stderr, "p100e::fast::attn_decode: scratch allocation failed\n");
             return false;
@@ -608,6 +610,13 @@ static bool attn_scratch(const kv_cache & c, Scratch *& out) {
     }
     out = &sc;
     return true;
+}
+
+bool attn_decode_reserve(int Hkv) {
+    kv_cache c;
+    c.Hkv = Hkv;
+    Scratch * sc = nullptr;
+    return attn_scratch(c, sc);
 }
 
 static bool shape_ok(const kv_cache & c, int T, int Hq) {

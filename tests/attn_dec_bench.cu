@@ -1,6 +1,8 @@
 // Decode attention timing at depth for the per-GPU shape of the TP=2 Qwen3.8-27B split (Hkv = 2, Hq = 12, D = 256):
 // v1 (fast::attn_decode with P100E_ATTN_DEC=1 semantics is not switchable at runtime, so v1 is timed through a
 // separate run) vs fast::attn_decode2 with a sweep of split counts. usage: p100e-attn-dec-bench [depths...]
+// MRV_H16="0,1,2": time attn_decode2 under each P100E_DEC2_H16 mode (q8_0 only; one line per mode, re-read through
+// attn_dec2_reload_env), default: the mode the environment sets. P100E_DEC2_H16_PF=0 turns mode 2's K prefetch off.
 #include "fast/attn.cuh"
 #include "fast/attn_dec2.cuh"
 
@@ -64,6 +66,9 @@ int main(int argc, char ** argv) {
     if (const char * e = getenv("MRV_T")) { Ts.clear(); for (const char * c = e; *c; ++c) if (*c >= '1' && *c <= '8') Ts.push_back(*c - '0'); }
     std::vector<int> splits = {0, 28, 42, 56, 84, 112, 168};
     if (getenv("MRV_DEFSPLIT")) splits = {0, F::attn_dec2_nsplit(Hkv)};
+    std::vector<int> h16;   // MRV_H16 modes (-1 = leave the environment alone)
+    if (const char * e = getenv("MRV_H16")) for (const char * c = e; *c; ++c) if (*c >= '0' && *c <= '2') h16.push_back(*c - '0');
+    if (h16.empty()) h16.push_back(-1);
     std::vector<uint32_t> types = {F::KV_Q8_0, F::KV_Q4_0, F::KV_F16};
     if (getenv("MRV_Q8ONLY")) types = {F::KV_Q8_0};
     for (uint32_t type : types) {
@@ -78,8 +83,19 @@ int main(int argc, char ** argv) {
         CK(cudaStreamSynchronize(g_s));
         const double rowb = 2.0 * F::kv_row_bytes(type, Hkv, D);
         for (int dpt : depths) {
-            for (int T : Ts) {
-                printf("%-4s depth %6d T=%d:", type == F::KV_F16 ? "f16" : type == F::KV_Q8_0 ? "q8_0" : "q4_0", dpt, T);
+            for (int T : Ts) for (int hm : h16) {
+                if (hm >= 0 && type != F::KV_Q8_0 && hm != h16[0]) continue;   // H16 modes exist for q8_0 only
+                if (hm >= 0) {
+                    char b[4] = {(char) ('0' + hm), 0};
+#ifdef _WIN32
+                    _putenv_s("P100E_DEC2_H16", b);
+#else
+                    setenv("P100E_DEC2_H16", b, 1);
+#endif
+                    F::attn_dec2_reload_env();
+                }
+                printf("%-4s depth %6d T=%d%s:", type == F::KV_F16 ? "f16" : type == F::KV_Q8_0 ? "q8_0" : "q4_0", dpt, T,
+                       hm >= 0 && type == F::KV_Q8_0 ? (hm == 0 ? " h16=0" : hm == 1 ? " h16=1" : " h16=2") : "");
                 const float t1 = getenv("MRV_DEFSPLIT") ? 0.0f : time_ms([&] { F::attn_decode(q, c, o, T, dpt, Hq, 1.0f / 16, g_s); });
                 printf("  attn_decode %.4f ms (%.0f GB/s) |", t1, rowb * dpt / (t1 * 1e-3) / 1e9);
                 for (int sp : splits) {

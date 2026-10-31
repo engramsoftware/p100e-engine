@@ -1,5 +1,5 @@
 // KL-divergence evaluation against a llama-perplexity base file: see kld.h. The per-row math, the statistics and
-// the log formats are copied from the llama.cpp fork's tools/perplexity/perplexity.cpp (at 98ab7e5).
+// the log formats are copied from the llama.cpp fork's tools/perplexity/perplexity.cpp.
 #include "kld.h"
 
 #include <algorithm>

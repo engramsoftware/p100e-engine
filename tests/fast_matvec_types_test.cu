@@ -12,6 +12,9 @@
 // Exit code 0 only if every check passes.
 #include "fast/matvec.cuh"
 #include "matvec_internal.cuh"
+#include "matvec_q8s.cuh"
+#include "matvec_dec_q3x.cuh"   // + matvec_dec_kqh.cuh
+#include "matvec_dec_q5x.cuh"
 #include "gguf.h"
 #include "fast/unpack.cuh"
 #include "convert.cuh"
@@ -178,7 +181,7 @@ static void regress(cudaStream_t s, bool hashes) {
             } else {
                 double rmax = 0;
                 const std::vector<double> ref = ref_of(wd, hx, TMAX, n_in, n_out, rmax);
-                // the columns that must equal T = 1 follow P100E_MV_Q4R_TINV (matvec_q4r.cu): 0 (default, the earlier
+                // the columns that must equal T = 1 follow P100E_MV_Q4R_TINV (matvec_q4r.cu): 0 (default, the
                 // bit-identical warp choice) none, 1 T = 2..4 (MTP verify), 2 every T; the rest are counted, informational
                 static const int tinv_mode = getenv("P100E_MV_Q4R_TINV") ? atoi(getenv("P100E_MV_Q4R_TINV")) : 0;
                 const int strict_max = tinv_mode >= 2 ? TMAX : tinv_mode == 1 ? 4 : 1;
@@ -393,7 +396,7 @@ static void q6pad_checks(cudaStream_t s, bool hashes_only) {
         };
         void *dp = nullptr, *dr = nullptr, *d16p = nullptr;
         const fast::packed_weight wp = upload_pack(ps, dp);                  // default stride (padded unless P100E_Q6_PAD=0)
-        const fast::packed_weight wr = upload_pack(rb, dr);                  // raw stride (the old packing)
+        const fast::packed_weight wr = upload_pack(rb, dr);                  // raw stride (plain packing)
         const size_t ps16 = (rb + 15) / 16 * 16;
         const fast::packed_weight w16 = upload_pack(ps16, d16p);             // 16-byte padding
 
@@ -576,8 +579,545 @@ static void q6h_shape_checks(cudaStream_t s) {
     }
 }
 
+// ---- Q4_K / Q5_K / Q3_K kqh decoders (P100E_MV_Q4K_H16 / Q5K_H16 / Q3_H16, matvec_dec_kqh.cuh) ----------
+// Random valid blocks per format (random codes and scales, small positive f16 d / dmin), the per-GPU shard shapes of the
+// 27B model. Per (format, shape), with the format's switch on:
+//   - T invariance: column j of every T = 2..8 matvec() call == the T = 1 call on column j, bit for bit
+//   - matvec_prequantized T = 1..4 == matvec(); gate|up as two parts in one launch == the whole weight, T = 1..4
+//   - every wrm geometry (staged, K-phased, unstaged, hybrid) at T = 1 / 3 / 4 == the default T = 1 call
+//   - vs the switch-off kernels (dec_q4kr / q5kr / q3r: wrp at T = 1): max |new - old| / max |old| over 8 columns <= 4e-3
+//   - new and old vs the fp64 reference of ggml's dequantization (column 0, the first <= 512 rows): <= 4e-3
+static void kq_tune_checks(cudaStream_t s) {
+    struct ty { const char * name; uint32_t type; int bs, layout; int * sw; };
+    const ty types[] = {{"Q4_K", GGML_TYPE_Q4_K, 144, fast::LAYOUT_Q4KR, &fast::kqh_tune.q4k},
+                        {"Q5_K", GGML_TYPE_Q5_K, 176, fast::LAYOUT_Q5KR, &fast::kqh_tune.q5k},
+                        {"Q3_K", GGML_TYPE_Q3_K, 110, fast::LAYOUT_Q3R,  &fast::kqh_tune.q3}};
+    struct shp { const char * name; int64_t n_in, n_out, part; };
+    const shp shapes[] = {{"ffn_gate|up", 5120, 17408, 8704}, {"ffn_down", 8704, 5120, 0}, {"attn_out", 3072, 5120, 0},
+                          {"ssm_alpha", 5120, 24, 0}};
+    std::mt19937 rng(7311);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    const int TMAX = 8;
+    const fast::mv_tune_t saved = fast::mv_tune;
+    const fast::kqh_tune_t ksaved = fast::kqh_tune;
+    for (const ty & tt : types)
+        for (const shp & sh : shapes) {
+            const int64_t n_in = sh.n_in, n_out = sh.n_out, nb = n_in / 256;
+            const size_t rb = (size_t) nb * tt.bs, st = fast::pack_row_stride(tt.type, n_in, n_out);
+            std::vector<uint8_t> wb(st * n_out, 0);
+            for (int64_t r = 0; r < n_out; ++r)
+                for (int64_t b = 0; b < nb; ++b) {
+                    uint8_t * p = wb.data() + r * st + b * tt.bs;
+                    for (int i = 0; i < tt.bs; ++i) p[i] = (uint8_t) rng();
+                    auto put = [&](uint8_t * q, float lo, float hi) {
+                        const half h = __float2half(lo + (hi - lo) * (rng() % 1000) / 1000.0f);
+                        memcpy(q, &h, 2);
+                    };
+                    if (tt.type == GGML_TYPE_Q3_K) put(p + 108, 0.002f, 0.02f);
+                    else { put(p, 0.002f, 0.02f); put(p + 2, 0.0005f, 0.005f); }
+                }
+            std::vector<float> hx((size_t) TMAX * n_in);
+            for (auto & v : hx) v = nd(rng);
+            // fp64 reference of the first nref rows from ggml's dequantization of the raw (unpacked) rows
+            const int64_t nref = std::min<int64_t>(512, n_out);
+            std::vector<float> wref((size_t) nref * n_in);
+            {
+                std::vector<uint8_t> raw((size_t) nref * rb);
+                for (int64_t r = 0; r < nref; ++r) memcpy(raw.data() + r * rb, wb.data() + r * st, rb);
+                void * draw; float * dref;
+                CK(cudaMalloc(&draw, raw.size())); CK(cudaMalloc(&dref, wref.size() * 4));
+                CK(cudaMemcpy(draw, raw.data(), raw.size(), cudaMemcpyHostToDevice));
+                ggml_get_to_fp32_cuda((ggml_type) tt.type)(draw, dref, nref * n_in, s);
+                CK(cudaStreamSynchronize(s)); CK(cudaGetLastError());
+                CK(cudaMemcpy(wref.data(), dref, wref.size() * 4, cudaMemcpyDeviceToHost));
+                cudaFree(draw); cudaFree(dref);
+            }
+            void * dw; float * x; float * y; void * scr; void * qb;
+            CK(cudaMalloc(&dw, wb.size())); CK(cudaMalloc(&x, hx.size() * 4)); CK(cudaMalloc(&y, (size_t) TMAX * n_out * 4));
+            CK(cudaMalloc(&scr, fast::matvec_scratch_bytes(n_in, TMAX))); CK(cudaMalloc(&qb, fast::matvec_scratch_bytes(n_in, TMAX)));
+            CK(cudaMemcpy(dw, wb.data(), wb.size(), cudaMemcpyHostToDevice));
+            CK(cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+            const fast::packed_weight w = fast::pack_weight(tt.type, dw, n_in, n_out, s, st);
+            CK(cudaStreamSynchronize(s));
+            auto run = [&](int sw, int T, const float * xx) {
+                *tt.sw = sw;
+                CK(cudaMemsetAsync(y, 0xff, (size_t) T * n_out * 4, s));
+                fast::matvec(w, xx, y, T, scr, s);
+                CK(cudaStreamSynchronize(s)); CK(cudaGetLastError());
+                fast::kqh_tune = ksaved;
+                return d2h(y, (size_t) T * n_out);
+            };
+            auto ndiff = [](const float * a, const float * b, size_t n) {
+                long long d = 0;
+                for (size_t i = 0; i < n; ++i) d += memcmp(a + i, b + i, 4) != 0;
+                return d;
+            };
+            std::vector<std::vector<float>> n1(TMAX), o1(TMAX);
+            for (int j = 0; j < TMAX; ++j) { n1[j] = run(1, 1, x + (size_t) j * n_in); o1[j] = run(0, 1, x + (size_t) j * n_in); }
+            long long tinv = 0, pq = 0, geo = 0, parts = 0;
+            for (int T = 2; T <= TMAX; ++T) {
+                const std::vector<float> yT = run(1, T, x);
+                for (int j = 0; j < T; ++j) tinv += ndiff(&yT[(size_t) j * n_out], n1[j].data(), (size_t) n_out);
+            }
+            *tt.sw = 1;
+            for (int T = 1; T <= 4; ++T) {
+                fast::matvec_quantize(x, n_in, T, qb, s);
+                CK(cudaMemsetAsync(y, 0xff, (size_t) T * n_out * 4, s));
+                fast::matvec_prequantized(w, x, qb, y, T, s);
+                CK(cudaStreamSynchronize(s)); CK(cudaGetLastError());
+                const std::vector<float> hq = d2h(y, (size_t) T * n_out);
+                for (int j = 0; j < T; ++j) pq += ndiff(&hq[(size_t) j * n_out], n1[j].data(), (size_t) n_out);
+                if (sh.part) {
+                    float * yp;
+                    CK(cudaMalloc(&yp, (size_t) T * n_out * 4));
+                    CK(cudaMemsetAsync(yp, 0xff, (size_t) T * n_out * 4, s));
+                    const int64_t na = sh.part, nbb = n_out - sh.part;
+                    const fast::mv_out po[2] = {{yp, na}, {yp + (size_t) T * na, nbb}};
+                    fast::matvec_prequantized_parts(w, x, qb, po, 2, T, s);
+                    CK(cudaStreamSynchronize(s)); CK(cudaGetLastError());
+                    const std::vector<float> hp = d2h(yp, (size_t) T * n_out);
+                    for (int j = 0; j < T; ++j) {
+                        parts += ndiff(&hp[(size_t) j * na], n1[j].data(), (size_t) na);
+                        parts += ndiff(&hp[(size_t) T * na + (size_t) j * nbb], n1[j].data() + na, (size_t) nbb);
+                    }
+                    cudaFree(yp);
+                }
+            }
+            fast::kqh_tune = ksaved;
+            for (int g : {2, 3, 4, 6, 9, 10, 11, 12, 13, 21, 22, 23, 24, 25, 26, 27}) {
+                fast::mv_tune.wrm_geo = g;
+                for (int T : {1, 3, 4}) {
+                    const std::vector<float> yT = run(1, T, x);
+                    for (int j = 0; j < T; ++j) geo += ndiff(&yT[(size_t) j * n_out], n1[j].data(), (size_t) n_out);
+                }
+                fast::mv_tune.wrm_geo = saved.wrm_geo;
+            }
+            // Q3_K / Q5_K, switch 2 (q3x / q5x repack, matvec_dec_q3x.cuh / matvec_dec_q5x.cuh): the weight converted in
+            // place; T = 1..8 and three geometries == the q3h / q5kh T = 1 rows bit for bit; the prefill unpack (direct and
+            // shared-memory kernels) == the unpack of the original layout; converting back restores the bytes
+            long long xg = -1, xu = -1, xr = -1;
+            if (tt.type == GGML_TYPE_Q3_K || tt.type == GGML_TYPE_Q5_K) {
+                auto repack = tt.type == GGML_TYPE_Q3_K ? fast::q3x_repack : fast::q5x_repack;
+                xg = xu = xr = 0;
+                const int64_t nu = std::min<int64_t>(n_out, 2048);
+                std::vector<uint8_t> before(w.bytes), after(w.bytes);
+                CK(cudaMemcpy(before.data(), w.data, w.bytes, cudaMemcpyDeviceToHost));
+                half * u;
+                CK(cudaMalloc(&u, (size_t) nu * n_in * 2));
+                auto unpack = [&](int impl) {
+                    std::vector<uint16_t> h((size_t) nu * n_in);
+                    CK(cudaMemsetAsync(u, 0xff, h.size() * 2, s));
+                    fast::packed_to_f16(w, 0, nu, u, s, impl);
+                    CK(cudaStreamSynchronize(s)); CK(cudaGetLastError());
+                    CK(cudaMemcpy(h.data(), u, h.size() * 2, cudaMemcpyDeviceToHost));
+                    return h;
+                };
+                const std::vector<uint16_t> ud = unpack(fast::UNPACK_DIRECT), us = unpack(fast::UNPACK_SMEM);
+                if (!repack(w.data, n_out, n_in, fast::row_stride(w), true, s)) xr = 1;
+                CK(cudaStreamSynchronize(s)); CK(cudaGetLastError());
+                for (int T = 1; T <= TMAX; ++T) {
+                    const std::vector<float> yT = run(2, T, x);
+                    for (int j = 0; j < T; ++j) xg += ndiff(&yT[(size_t) j * n_out], n1[j].data(), (size_t) n_out);
+                }
+                for (int g : {3, 11, 22}) {
+                    fast::mv_tune.wrm_geo = g;
+                    const std::vector<float> yT = run(2, 4, x);
+                    for (int j = 0; j < 4; ++j) xg += ndiff(&yT[(size_t) j * n_out], n1[j].data(), (size_t) n_out);
+                    fast::mv_tune.wrm_geo = saved.wrm_geo;
+                }
+                *tt.sw = 2;
+                const std::vector<uint16_t> xd = unpack(fast::UNPACK_DIRECT), xs = unpack(fast::UNPACK_SMEM);
+                fast::kqh_tune = ksaved;
+                for (size_t i = 0; i < ud.size(); ++i) xu += (xd[i] != ud[i]) + (xs[i] != us[i]) + (ud[i] != us[i]);
+                if (!repack(w.data, n_out, n_in, fast::row_stride(w), false, s)) xr = 1;
+                CK(cudaMemcpy(after.data(), w.data, w.bytes, cudaMemcpyDeviceToHost));
+                for (size_t i = 0; i < before.size(); ++i) xr += before[i] != after[i];
+                cudaFree(u);
+            }
+            double omax = 0, dmax = 0;
+            for (int j = 0; j < TMAX; ++j)
+                for (int64_t i = 0; i < n_out; ++i) {
+                    omax = std::max(omax, (double) std::fabs(o1[j][i]));
+                    dmax = std::max(dmax, std::isfinite(n1[j][i]) ? (double) std::fabs(n1[j][i] - o1[j][i]) : INFINITY);
+                }
+            const double dold = dmax / omax;
+            double rmax = 0, en = 0, eo = 0;
+            std::vector<double> ref(nref);
+            for (int64_t r = 0; r < nref; ++r) {
+                double a = 0;
+                for (int64_t k = 0; k < n_in; ++k) a += (double) wref[(size_t) r * n_in + k] * hx[k];
+                ref[r] = a;
+                rmax = std::max(rmax, std::fabs(a));
+            }
+            for (int64_t r = 0; r < nref; ++r) {
+                en = std::max(en, std::isfinite(n1[0][r]) ? std::fabs(n1[0][r] - ref[r]) : INFINITY);
+                eo = std::max(eo, std::isfinite(o1[0][r]) ? std::fabs(o1[0][r] - ref[r]) : INFINITY);
+            }
+            en /= rmax; eo /= rmax;
+            fast::mv_tune = saved;
+            fast::kqh_tune = ksaved;
+            const bool ok = w.layout == tt.layout && tinv == 0 && pq == 0 && geo == 0 && parts == 0 && dold <= 4e-3 &&
+                            en <= 4e-3 && eo <= 4e-3 && xg <= 0 && xu <= 0 && xr <= 0;
+            char xs[96] = "";
+            if (xg >= 0) snprintf(xs, sizeof xs, " | %s: vs %s %lld, unpack %lld, round trip %lld differ", tt.type == GGML_TYPE_Q3_K ? "q3x" : "q5x", tt.type == GGML_TYPE_Q3_K ? "q3h" : "q5kh", xg, xu, xr);
+            printf("  kq-tune %-4s %-11s %5lld x %5lld: T-inv %lld, prequant %lld, geos %lld, parts %lld differ | new vs old "
+                   "%.2e | vs fp64 new %.2e old %.2e%s  %s\n", tt.name, sh.name, (long long) n_in, (long long) n_out, tinv, pq,
+                   geo, parts, dold, en, eo, xs, ok ? "PASS" : "FAIL");
+            if (!ok) ++fails;
+            cudaFree(dw); cudaFree(x); cudaFree(y); cudaFree(scr); cudaFree(qb);
+        }
+    fast::mv_tune = saved;
+    fast::kqh_tune = ksaved;
+}
+
+// q8_wrk (K-phased staged q8_0, T = 2..4, matvec_q8wrk.cu) on the per-GPU shard shapes of a Q8_0
+// model file that q8_wrs does not take: the default and every geometry (61..63) give, for column j of a T-column call,
+// the bits of the legacy q8r_gemv T = 1 call on column j (mv_tune.variant -1); plus us per call vs q8_wrm (geo 43, the
+// path before) on the local GPU. The 124,160-row output head is run at 1/5 of its rows (24,832: the same per-row work,
+// 5x fewer tile rounds; the 3070 here has little free memory).
+// q8_wrk at T = 1 too (P100E_MV_Q8_T1K) and geometries 64 / 65: every geometry (the default per T,
+// 0 = the kernels before, 61..65) at every T = 1..4 must give column j the legacy T = 1 bits (no timings: the 3070 is
+// for correctness only).
+static void q8wrk_checks(cudaStream_t s) {
+    const fast::mv_tune_t saved = fast::mv_tune;
+    int saved_geo[5];
+    for (int t = 1; t <= 4; ++t) saved_geo[t] = fast::q8_wrk_geo(t);
+    auto set_geo = [&](int g) { for (int t = 1; t <= 4; ++t) fast::q8_wrk_geo(t) = g < 0 ? saved_geo[t] : g; };
+    std::mt19937 rng(8642);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    struct shp { int64_t n_in, n_out; const char * name; };
+    const shp shapes[] = {{5120, 5120, "in-proj/eh R2"}, {5120, 8704, "ffn gate/up"}, {8704, 5120, "ffn_down"},
+                          {3072, 5120, "ssm_out"}, {10240, 5120, "eh_proj R1"}, {5120, 2049, "odd rows"},
+                          {5120, 24832, "head/5"}};
+    for (const shp & sh : shapes) {
+        const int64_t nb = sh.n_in / 32;
+        std::vector<uint8_t> wb((size_t) sh.n_out * nb * 34);
+        for (size_t b = 0; b < (size_t) sh.n_out * nb; ++b) {
+            uint8_t * p = wb.data() + b * 34;
+            const half h = __float2half(0.002f + 0.01f * (rng() % 1000) / 1000.0f);
+            memcpy(p, &h, 2);
+            for (int i = 2; i < 34; ++i) p[i] = (uint8_t) rng();
+        }
+        std::vector<float> hx((size_t) 4 * sh.n_in);
+        for (auto & v : hx) v = nd(rng);
+        void * dw; float * x; float * y;
+        CK(cudaMalloc(&dw, wb.size())); CK(cudaMalloc(&x, hx.size() * 4)); CK(cudaMalloc(&y, (size_t) 4 * sh.n_out * 4));
+        CK(cudaMemcpy(dw, wb.data(), wb.size(), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+        const fast::packed_weight w = fast::pack_weight(GGML_TYPE_Q8_0, dw, sh.n_in, sh.n_out, s);
+        CK(cudaStreamSynchronize(s));
+        auto run = [&](int variant, int geo, int T, const float * xx) {
+            fast::mv_tune.variant = variant; set_geo(geo);
+            CK(cudaMemsetAsync(y, 0xff, (size_t) T * sh.n_out * 4, s));
+            fast::matvec(w, xx, y, T, nullptr, s);
+            CK(cudaStreamSynchronize(s)); CK(cudaGetLastError());
+            fast::mv_tune.variant = saved.variant; set_geo(-1);
+            return d2h(y, (size_t) T * sh.n_out);
+        };
+        std::vector<float> leg[4];
+        for (int j = 0; j < 4; ++j) leg[j] = run(-1, -1, 1, x + (size_t) j * sh.n_in);
+        const int geos[] = {-1, 0, 61, 62, 63, 64, 65};   // -1 = the defaults per T
+        constexpr int NG = 7;
+        long long diff[NG][5] = {};
+        bool ok = true;
+        for (int gi = 0; gi < NG; ++gi)
+            for (int T = 1; T <= 4; ++T) {
+                const std::vector<float> yT = run(0, geos[gi], T, x);
+                for (int j = 0; j < T; ++j)
+                    for (int64_t i = 0; i < sh.n_out; ++i) diff[gi][T] += memcmp(&yT[(size_t) j * sh.n_out + i], &leg[j][i], 4) != 0;
+                ok = ok && diff[gi][T] == 0;
+            }
+        printf("  q8_0 %5lld -> %5lld %-13s vs legacy T=1, differ at T=1/2/3/4:", (long long) sh.n_in, (long long) sh.n_out, sh.name);
+        for (int gi = 0; gi < NG; ++gi) {
+            if (geos[gi] < 0) printf(" default(%d,%d,%d,%d)", saved_geo[1], saved_geo[2], saved_geo[3], saved_geo[4]);
+            else printf(" %d", geos[gi]);
+            printf(" %lld/%lld/%lld/%lld", diff[gi][1], diff[gi][2], diff[gi][3], diff[gi][4]);
+        }
+        printf("  %s\n", ok ? "PASS" : "FAIL");
+        if (!ok) ++fails;
+        cudaFree(dw); cudaFree(x); cudaFree(y);
+    }
+    fast::mv_tune = saved;
+    set_geo(-1);
+}
+
+// ---- Q4_0 on the warp-rows family (P100E_MV_Q4R_WRM, matvec_dec_q4r.cuh) -------------------------------
+// The live 2-GPU shard shapes of the Q4_0 model. Per shape, with mv_tune.q4r_wrm = 1 (the switch default) as the reference:
+//   - T invariance: column j of every T = 2..8 matvec() call equals the T = 1 call on column j, bit for bit
+//   - matvec_prequantized (wrq at T = 1, mv_wrm above) == matvec(), T = 1..4; q4r_wrm = 2 (mv_wrm at T = 1) == q4r_wrm = 1
+//   - every wrm geometry (staged, K-phased, unstaged, hybrid) at T = 3 / 4 == the T = 1 call
+//   - gate|up as two parts in one launch (matvec_prequantized_parts) == the T = 1 call on the whole weight, T = 1..4
+//   - vs the legacy q4r kernel (q4r_wrm = 0): max |new - legacy| / max |legacy| over 8 columns (summation order differs:
+//     informational, but must be <= 4e-3), and both vs the fp64 reference of the dequantized weights (column 0, <= 4e-3)
+//   - a rough local speed line (us per matvec() call, legacy vs new, T = 1 / 2 / 4): NOT the P100
+static void q4r_wrm_checks(cudaStream_t s) {
+    struct shp { const char * name; int64_t n_in, n_out, part; };
+    const shp shapes[] = {{"ffn_gate|up", 5120, 17408, 8704}, {"ffn_down", 8704, 5120, 0}, {"attn_q", 5120, 6144, 0},
+                          {"attn_qkv", 5120, 5120, 0}, {"attn_gate", 5120, 3072, 0}, {"attn_out", 3072, 5120, 0},
+                          {"attn_k", 5120, 512, 0}, {"ssm_alpha", 5120, 24, 0}};
+    std::mt19937 rng(4040);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    const int TMAX = 8;
+    const fast::mv_tune_t saved = fast::mv_tune;
+    for (const shp sh : shapes) {
+        const int64_t n_in = sh.n_in, n_out = sh.n_out;
+        std::vector<uint8_t> wb; std::vector<double> wd;
+        make_blocks(GGML_TYPE_Q4_0, n_in, n_out, rng, wb, wd);
+        std::vector<float> hx((size_t) TMAX * n_in);
+        for (auto & v : hx) v = nd(rng);
+        void * dw; float * x; float * y; void * scr; void * qb;
+        CK(cudaMalloc(&dw, wb.size())); CK(cudaMalloc(&x, hx.size() * 4)); CK(cudaMalloc(&y, (size_t) TMAX * n_out * 4));
+        CK(cudaMalloc(&scr, fast::matvec_scratch_bytes(n_in, TMAX))); CK(cudaMalloc(&qb, fast::matvec_scratch_bytes(n_in, TMAX)));
+        CK(cudaMemcpy(dw, wb.data(), wb.size(), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+        const fast::packed_weight w = fast::pack_weight(GGML_TYPE_Q4_0, dw, n_in, n_out, s);
+        CK(cudaStreamSynchronize(s));
+        auto run = [&](int mode, int T, const float * xx) {
+            fast::mv_tune.q4r_wrm = mode;
+            CK(cudaMemsetAsync(y, 0xff, (size_t) T * n_out * 4, s));
+            fast::matvec(w, xx, y, T, scr, s);
+            CK(cudaStreamSynchronize(s)); CK(cudaGetLastError());
+            fast::mv_tune.q4r_wrm = saved.q4r_wrm;
+            return d2h(y, (size_t) T * n_out);
+        };
+        auto ndiff = [](const float * a, const float * b, size_t n) {
+            long long d = 0;
+            for (size_t i = 0; i < n; ++i) d += memcmp(a + i, b + i, 4) != 0;
+            return d;
+        };
+        std::vector<std::vector<float>> n1(TMAX), leg(TMAX);
+        for (int j = 0; j < TMAX; ++j) { n1[j] = run(1, 1, x + (size_t) j * n_in); leg[j] = run(0, 1, x + (size_t) j * n_in); }
+        long long tinv = 0, pq = 0, m2 = 0, geo = 0, parts = 0;
+        for (int T = 2; T <= TMAX; ++T) {
+            const std::vector<float> yT = run(1, T, x);
+            for (int j = 0; j < T; ++j) tinv += ndiff(&yT[(size_t) j * n_out], n1[j].data(), (size_t) n_out);
+        }
+        for (int j = 0; j < TMAX; ++j) m2 += ndiff(run(2, 1, x + (size_t) j * n_in).data(), n1[j].data(), (size_t) n_out);
+        fast::mv_tune.q4r_wrm = 1;
+        for (int T = 1; T <= 4; ++T) {
+            fast::matvec_quantize(x, n_in, T, qb, s);
+            CK(cudaMemsetAsync(y, 0xff, (size_t) T * n_out * 4, s));
+            fast::matvec_prequantized(w, x, qb, y, T, s);
+            CK(cudaStreamSynchronize(s)); CK(cudaGetLastError());
+            const std::vector<float> hq = d2h(y, (size_t) T * n_out);
+            for (int j = 0; j < T; ++j) pq += ndiff(&hq[(size_t) j * n_out], n1[j].data(), (size_t) n_out);
+            if (sh.part) {
+                float * yp;
+                CK(cudaMalloc(&yp, (size_t) T * n_out * 4));
+                CK(cudaMemsetAsync(yp, 0xff, (size_t) T * n_out * 4, s));
+                const int64_t na = sh.part, nbb = n_out - sh.part;
+                const fast::mv_out po[2] = {{yp, na}, {yp + (size_t) T * na, nbb}};
+                fast::matvec_prequantized_parts(w, x, qb, po, 2, T, s);
+                CK(cudaStreamSynchronize(s)); CK(cudaGetLastError());
+                const std::vector<float> hp = d2h(yp, (size_t) T * n_out);
+                for (int j = 0; j < T; ++j) {
+                    parts += ndiff(&hp[(size_t) j * na], n1[j].data(), (size_t) na);
+                    parts += ndiff(&hp[(size_t) T * na + (size_t) j * nbb], n1[j].data() + na, (size_t) nbb);
+                }
+                cudaFree(yp);
+            }
+        }
+        for (int g : {2, 3, 4, 6, 9, 10, 11, 12, 13, 21, 22, 23, 24, 25, 26, 27}) {
+            fast::mv_tune.wrm_geo = g;
+            for (int T : {3, 4}) {
+                const std::vector<float> yT = run(1, T, x);
+                for (int j = 0; j < T; ++j) geo += ndiff(&yT[(size_t) j * n_out], n1[j].data(), (size_t) n_out);
+            }
+            fast::mv_tune.wrm_geo = saved.wrm_geo;
+        }
+        // vs legacy, and both vs fp64 (column 0)
+        double lmax = 0, dmax = 0;
+        for (int j = 0; j < TMAX; ++j)
+            for (int64_t i = 0; i < n_out; ++i) {
+                lmax = std::max(lmax, (double) std::fabs(leg[j][i]));
+                dmax = std::max(dmax, std::isfinite(n1[j][i]) ? (double) std::fabs(n1[j][i] - leg[j][i]) : INFINITY);
+            }
+        const double dleg = dmax / lmax;
+        double rmax = 0;
+        const std::vector<double> ref = ref_of(wd, std::vector<float>(hx.begin(), hx.begin() + n_in), 1, n_in, n_out, rmax);
+        const double enew = worst_of(n1[0], ref, rmax), eleg = worst_of(leg[0], ref, rmax);
+        // local speed (3070 / 1660, not the P100): us per matvec() call
+        auto us = [&](int mode, int T) {
+            fast::mv_tune.q4r_wrm = mode;
+            for (int i = 0; i < 10; ++i) fast::matvec(w, x, y, T, scr, s);
+            cudaEvent_t e0, e1; CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
+            CK(cudaEventRecord(e0, s));
+            for (int i = 0; i < 100; ++i) fast::matvec(w, x, y, T, scr, s);
+            CK(cudaEventRecord(e1, s)); CK(cudaEventSynchronize(e1)); CK(cudaGetLastError());
+            float ms = 0; CK(cudaEventElapsedTime(&ms, e0, e1));
+            cudaEventDestroy(e0); cudaEventDestroy(e1);
+            fast::mv_tune.q4r_wrm = saved.q4r_wrm;
+            return ms * 10.0f;
+        };
+        fast::mv_tune = saved;
+        const bool ok = w.layout == fast::LAYOUT_Q4R && tinv == 0 && pq == 0 && m2 == 0 && geo == 0 && parts == 0 &&
+                        dleg <= 4e-3 && enew <= 4e-3 && eleg <= 4e-3;
+        printf("  q4r-wrm %-11s %5lld x %5lld (T=1 v%d): T-inv %lld, prequant %lld, mode2 %lld, geos %lld, parts %lld differ | "
+               "vs legacy %.2e | vs fp64 new %.2e legacy %.2e  %s\n", sh.name, (long long) n_in, (long long) n_out,
+               fast::default_t1_variant(w.layout, w.type, n_in, n_out), tinv, pq, m2, geo, parts, dleg, enew, eleg, ok ? "PASS" : "FAIL");
+        printf("      local us/call legacy -> new: T=1 %.1f -> %.1f, T=2 %.1f -> %.1f, T=4 %.1f -> %.1f\n",
+               us(0, 1), us(1, 1), us(0, 2), us(1, 2), us(0, 4), us(1, 4));
+        if (!ok) ++fails;
+        cudaFree(dw); cudaFree(x); cudaFree(y); cudaFree(scr); cudaFree(qb);
+    }
+    fast::mv_tune = saved;
+}
+
+// ---- IQ4_XS on the warp-rows family (P100E_MV_IQ4XS_WRM, matvec_dec_iq4xs.cuh) --------------------------------
+// The per-GPU shard shapes of an IQ4_XS model (n_in 5120 -> 8704 / 5120 / 3072 / 124160, 8704 -> 5120, 3072 -> 5120):
+//   - T invariance: column j of every T = 2..4 matvec() call equals the T = 1 call on column j, bit for bit
+//   - matvec_prequantized == matvec(), T = 1..4; every wrm geometry at T = 1..4 == the T = 1 call
+//   - vs the legacy kq-iq4xs kernel (mv_tune.variant -1): max |new - legacy| / max |legacy| over 4 columns (<= 4e-3),
+//     and both vs the fp64 reference of the dequantized weights (column 0, <= 4e-3)
+static const int8_t kv_iq4[16] = {-127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113};
+static void iq4xs_blocks(int64_t n_in, int64_t n_out, std::mt19937 & rng, std::vector<uint8_t> & wb) {
+    const int64_t nb = n_in / 256;
+    wb.assign((size_t) n_out * nb * 136, 0);
+    for (size_t i = 0; i < wb.size(); i += 136) {
+        uint8_t * p = wb.data() + i;
+        for (int k = 2; k < 136; ++k) p[k] = (uint8_t) rng();
+        const half h = __float2half(0.0002f + 0.001f * (rng() % 1000) / 1000.0f);
+        memcpy(p, &h, 2);
+    }
+}
+static double iq4xs_w(const uint8_t * row, int64_t k) {   // ggml dequantize_row_iq4_xs, value k of a row
+    const uint8_t * b = row + (k / 256) * 136;
+    const int ib = (int) (k % 256) / 32, j = (int) (k % 32);
+    half h; memcpy(&h, b, 2);
+    const uint16_t sh = (uint16_t) (b[2] | (b[3] << 8));
+    const int ls = ((b[4 + ib / 2] >> (4 * (ib % 2))) & 0xf) | (((sh >> (2 * ib)) & 3) << 4);
+    const uint8_t q = b[8 + 16 * ib + (j & 15)];
+    return (double) __half2float(h) * (ls - 32) * kv_iq4[j < 16 ? q & 15 : q >> 4];
+}
+static void iq4xs_checks(cudaStream_t s) {
+    struct shp { const char * name; int64_t n_in, n_out; };
+    const shp shapes[] = {{"ffn_gate/up", 5120, 8704}, {"attn_in", 5120, 5120}, {"attn_gate", 5120, 3072},
+                          {"output", 5120, 124160}, {"ffn_down", 8704, 5120}, {"attn_out", 3072, 5120}};
+    std::mt19937 rng(4141);
+    std::normal_distribution<float> nd(0.0f, 1.0f);
+    const int TMAX = 4;
+    const fast::mv_tune_t saved = fast::mv_tune;
+    double worst_leg = 0;
+    for (const shp sh : shapes) {
+        const int64_t n_in = sh.n_in, n_out = sh.n_out;
+        std::vector<uint8_t> wb;
+        iq4xs_blocks(n_in, n_out, rng, wb);
+        std::vector<float> hx((size_t) TMAX * n_in);
+        for (auto & v : hx) v = nd(rng);
+        void * dw; float * x; float * y; void * scr; void * qb;
+        CK(cudaMalloc(&dw, wb.size())); CK(cudaMalloc(&x, hx.size() * 4)); CK(cudaMalloc(&y, (size_t) TMAX * n_out * 4));
+        CK(cudaMalloc(&scr, fast::matvec_scratch_bytes(n_in, TMAX))); CK(cudaMalloc(&qb, fast::matvec_scratch_bytes(n_in, TMAX)));
+        CK(cudaMemcpy(dw, wb.data(), wb.size(), cudaMemcpyHostToDevice));
+        CK(cudaMemcpy(x, hx.data(), hx.size() * 4, cudaMemcpyHostToDevice));
+        const fast::packed_weight w = fast::pack_weight(GGML_TYPE_IQ4_XS, dw, n_in, n_out, s);
+        CK(cudaStreamSynchronize(s));
+        auto run = [&](int variant, int geo, int T, const float * xx) {
+            fast::mv_tune.variant = variant; fast::mv_tune.wrm_geo = geo;
+            CK(cudaMemsetAsync(y, 0xff, (size_t) T * n_out * 4, s));
+            fast::matvec(w, xx, y, T, scr, s);
+            CK(cudaStreamSynchronize(s)); CK(cudaGetLastError());
+            fast::mv_tune = saved;
+            return d2h(y, (size_t) T * n_out);
+        };
+        auto ndiff = [](const float * a, const float * b, size_t n) {
+            long long d = 0;
+            for (size_t i = 0; i < n; ++i) d += memcmp(a + i, b + i, 4) != 0;
+            return d;
+        };
+        std::vector<std::vector<float>> n1(TMAX), leg(TMAX);
+        for (int j = 0; j < TMAX; ++j) { n1[j] = run(0, 0, 1, x + (size_t) j * n_in); leg[j] = run(-1, 0, 1, x + (size_t) j * n_in); }
+        long long tinv = 0, pq = 0, geo = 0;
+        for (int T = 2; T <= TMAX; ++T) {
+            const std::vector<float> yT = run(0, 0, T, x);
+            for (int j = 0; j < T; ++j) tinv += ndiff(&yT[(size_t) j * n_out], n1[j].data(), (size_t) n_out);
+        }
+        for (int T = 1; T <= TMAX; ++T) {
+            fast::matvec_quantize(x, n_in, T, qb, s);
+            CK(cudaMemsetAsync(y, 0xff, (size_t) T * n_out * 4, s));
+            fast::matvec_prequantized(w, x, qb, y, T, s);
+            CK(cudaStreamSynchronize(s)); CK(cudaGetLastError());
+            const std::vector<float> hq = d2h(y, (size_t) T * n_out);
+            for (int j = 0; j < T; ++j) pq += ndiff(&hq[(size_t) j * n_out], n1[j].data(), (size_t) n_out);
+        }
+        for (int g : {1, 2, 3, 4, 6, 9, 10, 11, 12, 13, 21, 22, 23, 24, 25, 26, 27})
+            for (int T = 1; T <= TMAX; ++T) {
+                const std::vector<float> yT = run(0, g, T, x);
+                for (int j = 0; j < T; ++j) geo += ndiff(&yT[(size_t) j * n_out], n1[j].data(), (size_t) n_out);
+            }
+        double lmax = 0, dmax = 0;
+        for (int j = 0; j < TMAX; ++j)
+            for (int64_t i = 0; i < n_out; ++i) {
+                lmax = std::max(lmax, (double) std::fabs(leg[j][i]));
+                dmax = std::max(dmax, std::isfinite(n1[j][i]) ? (double) std::fabs(n1[j][i] - leg[j][i]) : INFINITY);
+            }
+        const double dleg = dmax / lmax;
+        worst_leg = std::max(worst_leg, dleg);
+        double rmax = 0, enew = 0, eleg = 0;
+        std::vector<double> ref((size_t) n_out);
+        const size_t rb = (size_t) (n_in / 256) * 136;
+        for (int64_t r = 0; r < n_out; ++r) {
+            double a = 0;
+            for (int64_t k = 0; k < n_in; ++k) a += iq4xs_w(wb.data() + (size_t) r * rb, k) * hx[(size_t) k];
+            ref[(size_t) r] = a;
+            rmax = std::max(rmax, std::fabs(a));
+        }
+        for (int64_t r = 0; r < n_out; ++r) {
+            enew = std::max(enew, std::isfinite(n1[0][r]) ? std::fabs(n1[0][r] - ref[r]) / rmax : INFINITY);
+            eleg = std::max(eleg, std::isfinite(leg[0][r]) ? std::fabs(leg[0][r] - ref[r]) / rmax : INFINITY);
+        }
+        const bool named = !strcmp(fast::kernel_name(w), "iq4xs-wrm");
+        const bool ok = w.layout == fast::LAYOUT_KQRAW && named && tinv == 0 && pq == 0 && geo == 0 &&
+                        dleg <= 4e-3 && enew <= 4e-3 && eleg <= 4e-3;
+        printf("  iq4xs-wrm %-11s %5lld x %6lld (%s): T-inv %lld, prequant %lld, geos %lld differ | vs legacy %.2e | "
+               "vs fp64 new %.2e legacy %.2e  %s\n", sh.name, (long long) n_in, (long long) n_out, fast::kernel_name(w),
+               tinv, pq, geo, dleg, enew, eleg, ok ? "PASS" : "FAIL");
+        if (!ok) ++fails;
+        cudaFree(dw); cudaFree(x); cudaFree(y); cudaFree(scr); cudaFree(qb);
+    }
+    printf("  iq4xs-wrm max |new - legacy| / max |legacy| over all shapes: %.2e\n", worst_leg);
+    fast::mv_tune = saved;
+}
+
 int main(int argc, char ** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);
+    if (argc > 1 && !strcmp(argv[1], "--kq-tune")) {   // only the Q4_K / Q5_K / Q3_K kqh decoder checks
+        cudaStream_t qs;
+        CK(cudaStreamCreate(&qs));
+        kq_tune_checks(qs);
+        printf("%s (%d failing checks)\n", fails ? "FAILED" : "ALL PASSED", fails);
+        return fails ? 2 : 0;
+    }
+    // the Q4_1 checks cover the mv_wrm + dec_q41 path (P100E_MV_Q41_WRM, default off) unless the caller set the switch;
+    // the legacy kernel is still compared through mv_tune.variant -1
+    if (!getenv("P100E_MV_Q41_WRM")) {
+#ifdef _WIN32
+        _putenv_s("P100E_MV_Q41_WRM", "1");
+#else
+        setenv("P100E_MV_Q41_WRM", "1", 0);
+#endif
+    }
+    if (argc > 1 && !strcmp(argv[1], "--q8wrk")) {   // only the q8_wrk checks
+        cudaStream_t qs;
+        CK(cudaStreamCreate(&qs));
+        q8wrk_checks(qs);
+        printf("%s (%d failing checks)\n", fails ? "FAILED" : "ALL PASSED", fails);
+        return fails ? 2 : 0;
+    }
+    const bool q41_only = argc > 1 && !strcmp(argv[1], "--q41");   // only the Q4_1 type checks
+    if (argc > 1 && !strcmp(argv[1], "--iq4xs")) {   // only the IQ4_XS warp-rows checks
+        cudaStream_t qs;
+        CK(cudaStreamCreate(&qs));
+        iq4xs_checks(qs);
+        printf("%s (%d failing checks)\n", fails ? "FAILED" : "ALL PASSED", fails);
+        return fails ? 2 : 0;
+    }
+    if (argc > 1 && !strcmp(argv[1], "--q4r-wrm")) {   // only the Q4_0 warp-rows checks
+        cudaStream_t qs;
+        CK(cudaStreamCreate(&qs));
+        q4r_wrm_checks(qs);
+        printf("%s (%d failing checks)\n", fails ? "FAILED" : "ALL PASSED", fails);
+        return fails ? 2 : 0;
+    }
     if (argc > 1 && !strcmp(argv[1], "--bench")) return bench(argc > 2 ? atoi(argv[2]) : 200);
     if (argc > 1 && !strcmp(argv[1], "--gen-bench")) {   // generic f32 GEMV T = 1 speed (GB/s of weight bytes) vs q4r
         cudaStream_t bs;
@@ -721,6 +1261,7 @@ int main(int argc, char ** argv) {
     CK(cudaMemcpyFromSymbol(h_ksigns, ksigns_iq2xs, sizeof(h_ksigns)));
     const int TMAX = 8;
     for (uint32_t ty : types) {
+        if (q41_only && ty != GGML_TYPE_Q4_1) continue;
         const char * tn = ty == GGML_TYPE_F32 ? "f32" : ty == GGML_TYPE_F16 ? "f16" : ty == GGML_TYPE_BF16 ? "bf16" : ty == GGML_TYPE_Q4_1 ? "q4_1" : ty == GGML_TYPE_Q2_K ? "q2_K" : ty == GGML_TYPE_IQ1_S ? "iq1_s" : ty == GGML_TYPE_IQ1_M ? "iq1_m" : ty == GGML_TYPE_IQ2_XXS ? "iq2_xxs" : ty == GGML_TYPE_IQ2_XS ? "iq2_xs" : ty == GGML_TYPE_IQ2_S ? "iq2_s" : ty == GGML_TYPE_IQ3_XXS ? "iq3_xxs" : ty == GGML_TYPE_Q1_0 ? "q1_0" : ty == GGML_TYPE_Q2_0 ? "q2_0" : "iq3_s";
         const bool is_iq2 = ty == GGML_TYPE_IQ2_XXS || ty == GGML_TYPE_IQ2_XS || ty == GGML_TYPE_IQ2_S;
         printf("== %s: has_fast_path %d\n", tn, (int) fast::has_fast_path(ty));
@@ -969,6 +1510,29 @@ int main(int argc, char ** argv) {
                 }
                 printf(" | generic f32: err %.2e, T=1 %.1f us vs a16 %.1f us (%.0f GB/s)", eg, ms[0] * 20, ms[1] * 20,
                        wb.size() / (ms[1] / 50 * 1e6));
+                // the default (mv_wrm + dec_q41, P100E_MV_Q41_WRM) vs the fork's kernel (mv_tune.variant -1
+                // routes Q4_1 to launch_q41), T = 1..4: max |new - legacy| / max |ref|, and us per call (local GPU)
+                double dl = 0;
+                float tl[5] = {0}, tn[5] = {0};
+                for (int T = 1; T <= 4; ++T) {
+                    for (int k = 0; k < 2; ++k) {
+                        fast::mv_tune.variant = k ? -1 : 0;
+                        fast::matvec(w, x, k ? yg : y, T, scr, s);
+                        CK(cudaEventRecord(e0, s));
+                        for (int i = 0; i < 20; ++i) fast::matvec(w, x, k ? yg : y, T, scr, s);
+                        CK(cudaEventRecord(e1, s));
+                        CK(cudaEventSynchronize(e1));
+                        CK(cudaEventElapsedTime(k ? &tl[T] : &tn[T], e0, e1));
+                    }
+                    fast::mv_tune.variant = 0;
+                    const std::vector<float> hn = d2h(y, (size_t) T * n_out), hl = d2h(yg, (size_t) T * n_out);
+                    for (size_t i = 0; i < hn.size(); ++i) dl = std::max(dl, (double) std::fabs(hn[i] - hl[i]) / rmax);
+                }
+                const bool okl = dl <= lim;
+                printf("\n    vs legacy q41-a16 T=1..4: max|new-legacy|/max|ref| %.2e  %s | us new/legacy T1 %.1f/%.1f T2 %.1f/%.1f "
+                       "T3 %.1f/%.1f T4 %.1f/%.1f", dl, okl ? "PASS" : "FAIL", tn[1] * 50, tl[1] * 50, tn[2] * 50, tl[2] * 50,
+                       tn[3] * 50, tl[3] * 50, tn[4] * 50, tl[4] * 50);
+                if (!okl) ++fails;
             } else {
                 cudaEvent_t e0, e1;
                 CK(cudaEventCreate(&e0)); CK(cudaEventCreate(&e1));
@@ -985,12 +1549,21 @@ int main(int argc, char ** argv) {
             cudaFree(dw); cudaFree(x); cudaFree(y); cudaFree(y1); cudaFree(yg); cudaFree(scr);
         }
     }
+    if (q41_only) { printf("%s (%d failing checks)\n", fails ? "FAILED" : "ALL PASSED", fails); return fails ? 2 : 0; }
     printf("== regressions\n");
     regress(s, false);
     printf("== padded Q6_K rows (P100E_Q6_PAD)\n");
     q6pad_checks(s, false);
     printf("== Q6_K shapes and tunings at every T (P100E_MV_Q6_H16)\n");
     q6h_shape_checks(s);
+    printf("== Q4_K / Q5_K / Q3_K kqh decoders (P100E_MV_Q4K_H16 / Q5K_H16 / Q3_H16)\n");
+    kq_tune_checks(s);
+    printf("== q8_0 q8_wrk (K-phased staged)\n");
+    q8wrk_checks(s);
+    printf("== Q4_0 on the warp-rows family (P100E_MV_Q4R_WRM)\n");
+    q4r_wrm_checks(s);
+    printf("== IQ4_XS on the warp-rows family (P100E_MV_IQ4XS_WRM)\n");
+    iq4xs_checks(s);
     printf("%s (%d failing checks)\n", fails ? "FAILED" : "ALL PASSED", fails);
     if (both && !fails) return bench(both_reps);
     return fails ? 2 : 0;

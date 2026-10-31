@@ -12,6 +12,7 @@ import argparse
 import os
 import secrets
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -29,8 +30,88 @@ MIN_CMAKE = (3, 24)
 EXIT_ENGINE_FATAL = 3   # p100e-server exits with this on a fatal GPU error (docs/FLAGS.md)
 MAX_GPUS = 4
 DEFAULT_CONTEXT = 131072
+QWEN4_SLOT_CONTEXT = 262144
 ONE_GPU_CONTEXT = 32768   # fits next to a 13 GB model on one 16 GB P100 with q4_0 KV and a small ubatch
 ONE_GPU_UBATCH = 32
+
+# Proven fast-path defaults for Qwen4-35B-A3B / Flash-Next (qwen4exp MoE engine); existing env vars always win.
+QWEN4_FAST_ENV = {
+    "P100E_FN_CPU": "1",
+    "P100E_FN_CPU_PCIE": "0",
+    "P100E_FN_CPU_PREFILL": "1",
+    "P100E_FN_CPU_PREFILL_FEEDBACK": "1",
+    "P100E_FN_CPU_PIPE": "1",
+    "P100E_FN_CPU_PF": "2048",
+    "P100E_FN_LAYER_MAJOR": "1",
+    "P100E_FN_LM_FFN": "4096",
+    "P100E_FN_LM_FFN_STREAMS": "3",
+    "P100E_FN_ADAPT": "1",
+    "P100E_FN_ADAPT_Q4": "1",
+    "P100E_FN_ATTN_FAST": "1",
+    "P100E_FN_GRAPHS": "1",
+    "P100E_FN_VRAM_LOCK": "1",
+    "P100E_WARMUP": "1",
+    "P100E_FN_KV_VRAM_CELLS": "8192",
+    "P100E_FN_PLE_ASYNC": "1",
+    "P100E_FN_QSA_SPLIT": "1",
+    "P100E_FN_KV_DEDUP": "1",
+    "P100E_FN_AR_FLAG": "1",
+    "P100E_FN_GROUP_REM": "1",
+    "P100E_FN_KV_WIN_DELTA": "1",
+    "P100E_FN_MTP_PF": "1",
+    "P100E_FN_MTP_TAU": "0.5",
+    "P100E_FN_MTP_ROWS": "6",
+    "P100E_FN_CKPT_SHORT": "1024",
+    "P100E_FN_SHORT_READ": "64",
+    "P100E_MV_Q8_HC": "1",
+    "P100E_MV_Q8_HCS": "1",
+    "P100E_MV_Q8_HCS_TMIN": "4",
+    "P100E_FN_HC_Q8N": "1",
+    "P100E_FN_HC_TAIL": "1",
+    "P100E_MV_KQ_MINB": "6",
+    "P100E_FN_SPLIT_LAUNCH": "1",
+    "P100E_FN_LEND": "1",
+    "P100E_FN_LOOKUP": "1",
+    "P100E_FN_LOOKUP_MAX": "5",
+}
+
+
+def gguf_arch(path):
+    """Read general.architecture from a GGUF header (pure Python, no dependencies)."""
+    sizes = {0: 1, 1: 1, 2: 2, 3: 2, 4: 4, 5: 4, 6: 4, 7: 1, 10: 8, 11: 8, 12: 8}
+    try:
+        with open(path, "rb") as f:
+            if f.read(4) != b"GGUF":
+                return ""
+            ver, _nt, nkv = struct.unpack("<IQQ", f.read(20))
+            if ver < 2:
+                return ""
+            def rstr():
+                n = struct.unpack("<Q", f.read(8))[0]
+                return f.read(n).decode("utf-8", "replace")
+            def skip(t):
+                if t == 8:
+                    f.seek(struct.unpack("<Q", f.read(8))[0], 1)
+                elif t == 9:
+                    et, cnt = struct.unpack("<IQ", f.read(12))
+                    if et in sizes:
+                        f.seek(sizes[et] * cnt, 1)
+                    else:
+                        for _ in range(cnt):
+                            skip(et)
+                elif t in sizes:
+                    f.seek(sizes[t], 1)
+                else:
+                    raise ValueError(t)
+            for _ in range(min(nkv, 256)):
+                k = rstr()
+                t = struct.unpack("<I", f.read(4))[0]
+                if k == "general.architecture" and t == 8:
+                    return rstr()
+                skip(t)
+    except Exception:
+        return ""
+    return ""
 
 
 def run_text(cmd, env=None):
@@ -212,22 +293,37 @@ def key_file():
     return KEY_FILE
 
 
-def server_command(args, gpus):
+def server_command(args, gpus, arch=""):
     exe = Path(args.exe) if args.exe else BUILD / f"p100e-server{EXE}"
     one_gpu = len(gpus) == 1
-    context = args.context or (ONE_GPU_CONTEXT if one_gpu else DEFAULT_CONTEXT)
+    is_fn = arch == "qwen4exp"
+    if is_fn:
+        context = args.context or (QWEN4_SLOT_CONTEXT * max(1, args.chats))
+        ubatch = 512
+    else:
+        context = args.context or (ONE_GPU_CONTEXT if one_gpu else DEFAULT_CONTEXT)
+        ubatch = ONE_GPU_UBATCH if one_gpu else 2048
     cmd = [str(exe), "-m", args.model, "--alias", args.name or Path(args.model).stem,
            "--host", "0.0.0.0" if args.share else "127.0.0.1", "--port", str(args.port),
-           "-c", str(context), "-np", str(args.chats), "-ub", str(ONE_GPU_UBATCH if one_gpu else 2048), "--jinja"]
+           "-c", str(context), "-np", str(args.chats), "-ub", str(ubatch), "--jinja"]
     cmd += ["--p100e-devices", ",".join(str(g) for g in gpus)]
     if args.mmproj:
         cmd += ["--mmproj", args.mmproj]
-    if args.no_mtp or one_gpu:   # MTP needs 2 to 4 GPUs (src/tp_model.cu)
-        cmd += ["--p100e-mtp", "0"]
-    if args.small_cache or one_gpu:
-        cmd += ["--p100e-kv", "q4_0"]
-    if one_gpu:   # without a set pool size, the vision reserve leaves no room for the KV pool on one card
-        cmd += ["--p100e-pool-tokens", str(context)]
+    if is_fn:
+        cmd += ["--p100e-fn-max-t", "512"]
+        if "--p100e-fn-slots" not in args.extra:
+            cmd += ["--p100e-fn-slots", "auto"]
+        if args.no_mtp:
+            cmd += ["--p100e-mtp", "0"]
+        elif "--p100e-mtp" not in args.extra:
+            cmd += ["--p100e-mtp", "5"]
+    else:
+        if args.no_mtp or one_gpu:   # MTP needs 2 to 4 GPUs (src/tp_model.cu)
+            cmd += ["--p100e-mtp", "0"]
+        if args.small_cache or one_gpu:
+            cmd += ["--p100e-kv", "q4_0"]
+        if one_gpu:   # without a set pool size, the vision reserve leaves no room for the KV pool on one card
+            cmd += ["--p100e-pool-tokens", str(context)]
     if args.share:
         cmd += ["--api-key-file", str(KEY_FILE if args.dry_run else key_file()), "--p100e-no-remote-images"]
     return cmd + args.extra
@@ -237,6 +333,10 @@ def cmd_start(args):
     if not Path(args.model).is_file():
         print(f"Model file not found: {args.model}")
         return 1
+    if args.mmproj and not Path(args.mmproj).is_file():
+        print(f"Vision mmproj file not found: {args.mmproj}")
+        return 1
+    arch = gguf_arch(args.model)
     if args.gpus:
         chosen = [int(g) for g in args.gpus.split(",")]
     else:
@@ -250,15 +350,34 @@ def cmd_start(args):
             print(f"Using GPU {index}: {name}, {mib // 1024} GB")
         if len({g[2] for g in picked}) > 1:
             print("These GPUs differ in size. If loading fails, pick with --gpus, or add --p100e-split after --.")
-    cmd = server_command(args, chosen)
+    cmd = server_command(args, chosen, arch=arch)
     # nvidia-smi counts in PCI order and CUDA by default does not, so make both agree
     env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID")
+    added_env = {}
+    if arch == "qwen4exp":
+        print("Detected Qwen4 / Flash-Next MoE model (qwen4exp): enabling fast MoE + CPU offload defaults.")
+        for k, v in QWEN4_FAST_ENV.items():
+            if k not in env:
+                env[k] = v
+                added_env[k] = v
+        if args.mmproj:
+            for k, v in (("P100E_FN_NVIT_RESERVE_MB", "400"), ("P100E_NVIT_BORROW", "0")):
+                if k not in env:
+                    env[k] = v
+                    added_env[k] = v
     if args.dry_run:
+        if added_env:
+            print("Env defaults:", " ".join(f"{k}={v}" for k, v in sorted(added_env.items())))
         print(subprocess.list2cmdline(cmd))
         return 0
     if not Path(cmd[0]).is_file():
         print(f"{cmd[0]} is not built yet. Run: python p100e.py setup")
         return 1
+    if args.mmproj:
+        vis_lib = Path(cmd[0]).parent / ("p100e-vision.dll" if WINDOWS else "libp100e-vision.so")
+        if not vis_lib.is_file():
+            print(f"Vision library not found ({vis_lib.name}). Rebuild with: python p100e.py setup --vision")
+            return 1
     where = "this machine's address" if args.share else "127.0.0.1"
     print(f"\nStarting. When the log says 'model loaded', connect to http://{where}:{args.port}/v1\n", flush=True)
     while True:

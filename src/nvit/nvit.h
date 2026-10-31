@@ -1,6 +1,6 @@
 // p100e-native vision encoder for the Qwen3.8 mmproj (projector qwen3vl_merger): CPU preprocessing with mtmd's exact
 // math, then the ViT (27 pre-LN blocks, hidden 1152, 16 heads x 72, GELU-tanh MLP 4304, 2D vision RoPE, full attention)
-// and the 2x2 merger (4608 -> 4608 -> 5120) on one or two GPUs. No llama.cpp / ggml at runtime.
+// and the 2x2 merger (4608 -> 4608 -> projection_dim: 5120 27B, 2560 Flash-Next, 2048 Qwen4-35B-A3B) on one or two GPUs. No llama.cpp / ggml at runtime.
 //
 // Split over two GPUs: sequence-parallel (each GPU owns half of the patches for every op; the K / V rows of each layer
 // are exchanged once per block over P2P so every GPU's attention sees all keys). Per layer and GPU that moves
@@ -27,7 +27,7 @@
 namespace p100e::nvit {
 
 // ---------------------------------------------------------------------------------------------------------------------
-// preprocessing (CPU). Bit-identical to mtmd (fork 98ab7e5): stb_image decode to RGB (mtmd_helper_bitmap_init_from_buf),
+// preprocessing (CPU). Bit-identical to mtmd (the bundled llama.cpp fork): stb_image decode to RGB (mtmd_helper_bitmap_init_from_buf),
 // smart_resize to multiples of 32 px inside [min_tokens, max_tokens] x 1024 px (calc_size_preserved_ratio), Pillow-style
 // fixed-point bicubic resize with PAD_CEIL letterboxing in black (img_tool::resize), /255, (x - 0.5) / 0.5.
 
@@ -97,7 +97,7 @@ public:
     encoder(const encoder &) = delete;
     encoder & operator=(const encoder &) = delete;
 
-    int n_embd() const;                 // 5120 (projection_dim)
+    int n_embd() const;                 // projection_dim: 5120 (Qwen3.8-27B), 2560 (Qwen3.8-Flash-Next), or 2048 (Qwen4-35B-A3B)
     int n_ranks() const;
     // scratch per device for an image of n_tokens merged tokens
     size_t scratch_bytes(int n_tokens) const;

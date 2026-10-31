@@ -372,6 +372,6 @@ std::unique_ptr<p100e::engine> p100e::make_engine_fn(const p100e::engine_fn_para
     t.n_ctx = p.n_ctx;
     t.n_ubatch = p.max_t;
     t.mtp_k = p.mtp_k;
-    t.n_seq = 1;
+    t.n_seq = std::max(1, p.n_seq);
     return make_engine_tp(t);
 }

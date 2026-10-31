@@ -32,9 +32,14 @@ int main(int argc, char ** argv) {
     }
 }
 
+// argv[3] = q4_0 (P100E_PF_FUSEDQ4R): the same on every Q4_0 tensor (q4r layout, fold_opts::q4r) instead
 static int run(int argc, char ** argv) {
     const char * path = argc > 1 ? argv[1] : "model.gguf";
     const int reps = argc > 2 ? atoi(argv[2]) : 5;
+    const bool q40 = argc > 3 && !strcmp(argv[3], "q4_0");
+    const uint32_t wtype = q40 ? 2u : 12u;                 // GGML_TYPE_Q4_0 / GGML_TYPE_Q4_K
+    const int64_t blk = q40 ? 32 : 256, kmul = q40 ? 128 : 256;
+    const int want_layout = q40 ? fast::LAYOUT_Q4R : fast::LAYOUT_Q4KR;
     gguf_file g(path);
     cudaDeviceProp prop;
     CK(cudaGetDeviceProperties(&prop, 0));
@@ -44,17 +49,17 @@ static int run(int argc, char ** argv) {
     cudaEvent_t e0, e1;
     CK(cudaEventCreate(&e0));
     CK(cudaEventCreate(&e1));
-    const qtype_info & ti = get_type_info(12u);
+    const qtype_info & ti = get_type_info(wtype);
 
-    // shapes: (n_in, n_out) of each q4_K tensor and its halves, cut from that tensor
+    // shapes: (n_in, n_out) of each q4_K (q4_0) tensor and its halves, cut from that tensor
     std::set<std::pair<int64_t, int64_t>> seen;
     struct shape { int64_t n_in, n_out; const gguf_tensor * t; };
     std::vector<shape> shapes;
     for (const auto & u : g.tensors) {
-        if (u.type != 12u || u.n_dims != 2) continue;
+        if (u.type != wtype || u.n_dims != 2) continue;
         const int64_t a = u.ne[0], b = u.ne[1];
         for (auto sh : {std::make_pair(a, b), std::make_pair(a, b / 2), std::make_pair(a / 2, b)})
-            if (sh.first % 256 == 0 && sh.second % 4 == 0 && sh.second > 0 && seen.insert(sh).second)
+            if (sh.first % kmul == 0 && sh.second % 4 == 0 && sh.second > 0 && seen.insert(sh).second)
                 shapes.push_back({sh.first, sh.second, &u});
     }
     const int Ts[] = {7, 16, 50, 128, 300};
@@ -63,14 +68,14 @@ static int run(int argc, char ** argv) {
     int cases = 0;
     for (const shape & sh : shapes) {
         const int64_t n_in = sh.n_in, n_out = sh.n_out;
-        const size_t rb = (size_t) (n_in / 256 * ti.size), rb_src = (size_t) (sh.t->ne[0] / 256 * ti.size);
+        const size_t rb = (size_t) (n_in / blk * ti.size), rb_src = (size_t) (sh.t->ne[0] / blk * ti.size);
         std::vector<uint8_t> hw(rb * n_out);
         for (int64_t r = 0; r < n_out; ++r) memcpy(hw.data() + r * rb, (const uint8_t *) sh.t->data + r * rb_src, rb);
         void * wpk;
         CK(cudaMalloc(&wpk, hw.size()));
         CK(cudaMemcpy(wpk, hw.data(), hw.size(), cudaMemcpyHostToDevice));
-        fast::packed_weight w = fast::pack_weight(12u, wpk, n_in, n_out, s);
-        if (w.layout != fast::LAYOUT_Q4KR) {
+        fast::packed_weight w = fast::pack_weight(wtype, wpk, n_in, n_out, s);
+        if (w.layout != want_layout) {
             printf("== %s %lld x %lld: layout %s, skipped\n", sh.t->name.c_str(), (long long) n_in, (long long) n_out,
                    fast::kernel_name(w));
             cudaFree(wpk);
@@ -117,7 +122,8 @@ static int run(int argc, char ** argv) {
                     fast::fold_opts oa, ob;
                     oa.out16 = ob.out16 = o16 != 0;
                     oa.raster = ob.raster = 4;
-                    ob.q4k = true;
+                    ob.q4k = !q40;
+                    ob.q4r = q40;
                     const size_t es = o16 ? 2 : 4;
                     const size_t nbytes = (size_t) T * n_out * es;
                     CK(cudaMemsetAsync(ya, 0x7f, nbytes, s));
@@ -143,7 +149,8 @@ static int run(int argc, char ** argv) {
             sg.w = k == 2 ? (const half *) w.data : w16;
             fast::fold_opts o;
             o.raster = 4;
-            o.q4k = k == 2;
+            o.q4k = k == 2 && !q40;
+            o.q4r = k == 2 && q40;
             CK(cudaEventRecord(e0, s));
             for (int i = 0; i < reps; ++i) {
                 if (k == 0) fast::packed_to_f16(w, 0, n_out, w16, s, fast::UNPACK_DIRECT);
@@ -161,7 +168,7 @@ static int run(int argc, char ** argv) {
         ++cases;
         cudaFree(x16); cudaFree(cs); cudaFree(ya); cudaFree(yb); cudaFree(w16); cudaFree(wpk);
     }
-    printf("\nSUMMARY: %d q4_K shapes, %lld / %lld outputs differ => %s\n", cases, mism_total, vals_total,
+    printf("\nSUMMARY: %d %s shapes, %lld / %lld outputs differ => %s\n", cases, q40 ? "q4_0" : "q4_K", mism_total, vals_total,
            mism_total == 0 && cases > 0 ? "PASS" : "FAIL");
     return mism_total == 0 && cases > 0 ? 0 : 2;
 }

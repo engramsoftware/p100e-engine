@@ -14,6 +14,10 @@ Steps (python -I tools/draft_vocab.py <cmd> ...):
          ranked token-id list: every non-normal token (control / user-defined: chat and tool markup, <think>) and
          the 256 byte tokens first, then by corpus count (desc), then by token id (BPE merge order) for the
          tokens the corpus never produced. p100e-run takes the first N ids of this file.
+  emit-txt <p100e-info --vocab dump> <ranked.txt> <out.txt> <N> [note]
+         the first N ranked ids as a text file for fn_model (P100E_FN_DRAFT_VOCAB=<file>): '#' header lines with the
+         vocab hash / size (checked against the GGUF at load), then one id per line, most frequent first.
+         Counts for Flash-Next came from tools/draft_vocab_count.py (HF tokenizers, local text).
 """
 import subprocess
 import sys
@@ -162,8 +166,24 @@ def cmd_emit(dump, ranked, out, n):
     print(f"wrote {out}: {len(ids)} ids, vocab hash {vocab_hash(toks):016x}")
 
 
+def cmd_emit_txt(dump, ranked, out, n, note=""):
+    kv, arrays = read_dump(dump)
+    toks = arrays["tokenizer.ggml.tokens"]
+    ids = [int(l) for l in open(ranked)][: int(n)]
+    with open(out, "w", newline="\n") as f:
+        f.write("# fn_model draft-head vocabulary (P100E_FN_DRAFT_VOCAB): token ids, most frequent first (tools/draft_vocab.py emit-txt)\n")
+        if note: f.write(f"# {note}\n")
+        f.write(f"# vocab_hash 0x{vocab_hash(toks):016x}\n")
+        f.write(f"# vocab_tokens {len(toks)}\n")
+        for i in ids: f.write(f"{i}\n")
+    print(f"wrote {out}: {len(ids)} ids, vocab hash {vocab_hash(toks):016x}")
+
+
 if __name__ == "__main__":
     c = sys.argv[1]
+    if c == "emit-txt":
+        cmd_emit_txt(*sys.argv[2:7])
+        sys.exit(0)
     if c == "emit":
         cmd_emit(*sys.argv[2:6])
         sys.exit(0)

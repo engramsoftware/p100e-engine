@@ -1,5 +1,5 @@
-// p100e::fast chunked gated delta net, see gdn_chunked.cuh. Host side of the fork's gdn-chunked.cu (our fork
-// at 98ab7e5, from Kmic-68/llama.cpp 77e05601d, MIT) on p100e's buffers: the kernels are
+// p100e::fast chunked gated delta net, see gdn_chunked.cuh. Host side of the fork's gdn-chunked.cu (the bundled
+// llama.cpp fork, ported from Kmic-68/llama.cpp, MIT) on p100e's buffers: the kernels are
 // gdn_chunked_kernels.cuh (the fork's gdn-chunked.cuh), instantiated in fp32 and fp64 flavours as in the fork.
 #include "fast/gdn_chunked.cuh"
 

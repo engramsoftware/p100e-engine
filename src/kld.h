@@ -1,5 +1,5 @@
 // KL-divergence evaluation against a llama-perplexity base file (--kl-divergence-base), reproducing
-// tools/perplexity/perplexity.cpp of the llama.cpp fork (at 98ab7e5) exactly:
+// tools/perplexity/perplexity.cpp of the llama.cpp fork exactly:
 //  - file: "_logits_" | uint32 n_ctx | int32 n_vocab | int32 n_chunk | int32 tokens[n_ctx * n_chunk] | per chunk
 //    n_scored = n_ctx - 1 - n_ctx/2 rows of nv = 2*((n_vocab+1)/2) + 4 uint16: row = float scale, float min_log_prob
 //    (4 uint16), then n_vocab quantized log-probs q (log p = scale*q + min_log_prob), padding to nv

@@ -183,7 +183,7 @@ net_link::net_link(const std::vector<std::string> & nodes, int self, int connect
     if (const char * e = getenv("P100E_NET_SPIN"); e && *e && atoi(e) == 0) spin_us_ = 0;
     else if (const char * u = getenv("P100E_NET_SPIN_US"); u && *u) spin_us_ = atoi(u);
     net_startup();
-    const net_key & key = net_auth_key();   // P100E_NET_KEY_FILE (unset: one warning, no handshake, as before)
+    const net_key & key = net_auth_key();   // P100E_NET_KEY_FILE (unset: one warning, no handshake)
     const uint32_t proto = PROTO | (key.on ? HELLO_AUTH : 0);
     const int N = (int) nodes.size();
     if (N < 2) throw std::runtime_error("net: --net-nodes needs at least 2 nodes");

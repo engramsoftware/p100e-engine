@@ -23,7 +23,7 @@ struct kv_cache {
     // Paged layout (pt != nullptr): the cache of a sequence is a list of pages of 2^psh positions in a
     // shared pool. Position p of query row t lives at k / v + pt[(rtab ? rtab[t] : 0) + (p >> psh)] * pstride +
     // (p & (2^psh - 1)) * kv_row_bytes (pt = device page table(s), rtab = device per-row offsets into pt: rows of
-    // different sequences in one call). pt == nullptr: contiguous [n_ctx][row] as before. Only addresses change, never
+    // different sequences in one call). pt == nullptr: contiguous [n_ctx][row]. Only addresses change, never
     // the arithmetic: every kernel gives the paged cache the bits of the contiguous one.
     const int32_t * pt = nullptr;
     const int32_t * rtab = nullptr;
@@ -42,6 +42,8 @@ void kv_append(kv_cache &, const float * k, const float * v, int p0, int T, cuda
 // device must not overlap. Returns false (out untouched) when no kernel could run: unsupported shape, paged cache
 // that attn_decode2 refused, or a scratch allocation failure; the caller must not use out then.
 bool attn_decode(const float * q, const kv_cache &, float * out, int T, int p0, int Hq, float scale, cudaStream_t s);
+// allocate attn_decode's split scratch of the current device now (VRAM lock: not on the first call); false on failure
+bool attn_decode_reserve(int Hkv);
 
 // Prefill attention, any T >= 1 (meant for T > 4), f16 / q8_0 / q4_0 cache (returns false for other cache types / shapes
 // so the caller can fall back to attn_decode). Same contract as attn_decode: q, out [T][Hq][D] f32, query t at

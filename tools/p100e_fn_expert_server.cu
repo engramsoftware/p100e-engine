@@ -65,14 +65,34 @@ __global__ void keepalive_k(float * buf, long long cycles) {
     if (acc == 1234.5f) buf[threadIdx.x] = acc;   // never true: keeps the loads
 }
 
-bool grouped_layout(int l) { return l == fast::LAYOUT_Q4KR || l == fast::LAYOUT_Q4R || l == fast::LAYOUT_Q10 || l == fast::LAYOUT_Q20 || l == fast::LAYOUT_IQ2SR; }
-bool grouped_nc_layout(int l) { return l == fast::LAYOUT_Q4KR || l == fast::LAYOUT_Q4R || l == fast::LAYOUT_IQ2SR; }
-void launch_grouped(int layout, const fast::mv_group * tab, int G, const fast::a16_args & a, cudaStream_t s, int nc = 1) {   // = fn_model's
+// the three below = fn_model's (src/fn_model.cu grouped_layout / grouped_nc_layout / launch_grouped): keep them in step,
+// or node 1 refuses a file whose expert layout node 0 runs (Qwen4 UD-Q6_K: q6r2 / q6r3 / q5kr; Q8_0: q8r; fn-q3 3-bit)
+bool grouped_layout(int l) {
+    return l == fast::LAYOUT_Q4KR || l == fast::LAYOUT_Q4R || l == fast::LAYOUT_Q10 || l == fast::LAYOUT_Q20 ||
+           l == fast::LAYOUT_IQ2SR || l == fast::LAYOUT_IQ2XXSR || l == fast::LAYOUT_IQ2XSR ||
+           l == fast::LAYOUT_IQ3XXSR || l == fast::LAYOUT_IQ3SR || l == fast::LAYOUT_IQ4NL ||
+           l == fast::LAYOUT_Q8R || l == fast::LAYOUT_Q6R2 || l == fast::LAYOUT_Q6R3 || l == fast::LAYOUT_Q5KR;
+}
+bool grouped_nc_layout(int l) {
+    return l == fast::LAYOUT_Q4KR || l == fast::LAYOUT_Q4R || l == fast::LAYOUT_IQ2SR ||
+           l == fast::LAYOUT_IQ2XXSR || l == fast::LAYOUT_IQ2XSR || l == fast::LAYOUT_IQ3XXSR || l == fast::LAYOUT_IQ3SR ||
+           l == fast::LAYOUT_Q8R || l == fast::LAYOUT_Q6R2 || l == fast::LAYOUT_Q6R3 || l == fast::LAYOUT_Q5KR;
+}
+void launch_grouped(int layout, const fast::mv_group * tab, int G, const fast::a16_args & a, cudaStream_t s, int nc = 1) {
     if (G <= 0) return;
     switch (layout) {
         case fast::LAYOUT_Q4KR:  fast::launch_q4kr_grouped_nc(tab, G, a, nc, s); break;
         case fast::LAYOUT_Q4R:   fast::launch_q4r_grouped_nc(tab, G, a, nc, s); break;
         case fast::LAYOUT_IQ2SR: fast::launch_iq2sr_grouped_nc(tab, G, a, nc, s); break;
+        case fast::LAYOUT_IQ2XXSR: fast::launch_iq2xxsr_grouped_nc(tab, G, a, nc, s); break;
+        case fast::LAYOUT_IQ2XSR:  fast::launch_iq2xsr_grouped_nc(tab, G, a, nc, s); break;
+        case fast::LAYOUT_IQ3XXSR: fast::launch_iq3r_grouped_nc(false, tab, G, a, nc, s); break;
+        case fast::LAYOUT_IQ3SR:   fast::launch_iq3r_grouped_nc(true, tab, G, a, nc, s); break;
+        case fast::LAYOUT_Q8R:     fast::launch_q8r_grouped_nc(tab, G, a, nc, s); break;
+        case fast::LAYOUT_Q6R2:    fast::launch_q6r2_grouped_nc(tab, G, a, nc, s); break;
+        case fast::LAYOUT_Q6R3:    fast::launch_q6r3_grouped_nc(tab, G, a, nc, s); break;
+        case fast::LAYOUT_Q5KR:    fast::launch_q5kr_grouped_nc(tab, G, a, nc, s); break;
+        case fast::LAYOUT_IQ4NL:   fast::launch_iq4nl_grouped(tab, G, a, s); break;
         case fast::LAYOUT_Q10:   fast::launch_q10_grouped(tab, G, a, s); break;
         default:                 fast::launch_q20_grouped(tab, G, a, s); break;
     }
@@ -99,7 +119,7 @@ struct gpu {
     void *qa = nullptr, *q2 = nullptr, *tab = nullptr, *gemm = nullptr;
     size_t gemm_bytes = 0;
     int32_t * gidx_pin = nullptr; fast::mv_group * tab_pin = nullptr; float * out_pin = nullptr;
-    // one-copy staging (default; --no-one-copy: three copies as before): [x rows | gather index | tables] in one pinned
+    // one-copy staging (default; --no-one-copy: three copies): [x rows | gather index | tables] in one pinned
     // block and one device block, so a request costs one H2D per GPU instead of three
     char * stg = nullptr; char * stg_pin = nullptr; size_t off_g = 0, off_t = 0;
     char * bounce = nullptr;
@@ -171,7 +191,7 @@ struct server {
     bool stop = false;
     std::vector<int32_t> landed;   // (served layer, expert) pairs landed since the last reply
     bool threads = true;           // --no-threads: issue the GPUs one after the other on the request thread
-    bool one_copy = true;          // --no-one-copy: x, index and tables in three copies per GPU (as before)
+    bool one_copy = true;          // --no-one-copy: x, index and tables in three copies per GPU
     bool merge_gu = false;         // --merge-gu: gate + up groups in one grouped launch per column width (same bits)
     std::vector<std::unique_ptr<worker>> workers;
 

@@ -149,6 +149,8 @@ public:
     std::vector<std::string> warnings() const;
     std::string dll_dir() const;               // where the DLLs were loaded from
     bool native() const;                        // the p100e-native encoder is in use (vision_opts::native)
+    // native encoder only: activation scratch per GPU for an image of n_tokens (the largest rank's share; 0 = not native)
+    size_t native_scratch_bytes(int n_tokens) const;
     // native encoder only: where its activations live during an encode - f() returns device regions, e.g.
     // tp_model::idle_scratch() (the LLM's prefill ring, idle between forwards; empty while a prefill runs). `hold` is the
     // lender's lease: kept until the encode returns. Without regions (or when one is too small) the encoder allocates

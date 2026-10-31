@@ -1,0 +1,31 @@
+name: Bug report
+description: Report a crash, build error, or unexpected behavior in p100e
+labels: ["bug"]
+body:
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened?
+      description: Describe the issue clearly and what you expected instead.
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: GPU(s) & OS
+      placeholder: "e.g. 2x Tesla P100 16GB, Ubuntu 24.04 / Windows 11, CUDA 12.9"
+    validations:
+      required: true
+  - type: input
+    id: model
+    attributes:
+      label: Model & Quantization
+      placeholder: "e.g. Qwen4-35B-A3B UD-Q6_K + mmproj-Q8_0.gguf"
+  - type: textarea
+    id: command
+    attributes:
+      label: Command & Logs
+      description: Paste your launch command (or `p100e.py start ... --dry-run`) and the relevant log output.
+      render: shell
+    validations:
+      required: true

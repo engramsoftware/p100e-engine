@@ -51,7 +51,7 @@ struct cache_args {
     int dturns = 4, dgen = 256;      // --cache-dturns / --cache-dgen: decoded-token reuse replay (0 turns: skipped)
     int fair_prompt = 20000;         // --fair-test N: the long prompt's tokens
     std::string only;                // --cache-only ab,file,dec,replay: cache test sections (default all)
-    std::vector<double> fair_shares{0.0, 0.5};   // --fair-shares a,b,..: decode_share values compared (0 = the old rule)
+    std::vector<double> fair_shares{0.0, 0.5};   // --fair-shares a,b,..: decode_share values compared (0 = the plain rule)
     std::string child_sess, child_expect;   // --cache-child <session> <expect>
     std::vector<std::string> argv;   // this process's arguments (the child's command line)
 };
@@ -734,7 +734,7 @@ static int run_cache_child(cache_args & A) {
 
 // ---- decode fairness ----
 // A session D decodes (short prompt, long answer); then a long prompt P (--fair-test N tokens, default 20000) arrives.
-// For each decode_share (--fair-shares, default 0 = one decode step per prefill chunk, the old rule, and 0.5): D's
+// For each decode_share (--fair-shares, default 0 = one decode step per prefill chunk, the plain rule, and 0.5): D's
 // decode t/s alone and while P prefills, the share of that window spent in decode steps, P's prefill time vs alone.
 // The chunks never change: P's tokens must be identical in every run, and D's tokens identical across runs.
 static int run_fair_test(cache_args & A) {
@@ -1004,7 +1004,7 @@ static int run_sched_test(cache_args & A) {
               threw ? msg : (S.get(j0).out == r0 ? "identical" : "MISMATCH"));
     }
     // release() of a session whose next turn is still queued fails that turn ('session released')
-    // instead of wedging admission (the queued continuation used to read sequence -1 inside step())
+    // instead of wedging admission (the queued continuation would read sequence -1 inside step())
     {
         const auto pa = prompt_of(16, std::max(64, (int) (m.pool_tokens() * 0.70)));
         sched S(m, d, so);

@@ -42,7 +42,7 @@ constexpr int NL = 27;
 constexpr int QKV = 3 * E;
 constexpr int FFP = 4352;                 // FF padded to a multiple of 64 (fold GEMM K)
 constexpr int MAXCH = 8;
-constexpr int NJOB = NL + 4;              // layers + merger halves (mm.0 rows 0..2303, 2304..4607; mm.2 0..2559, 2560..5119)
+constexpr int NJOB = NL + 4;              // layers + merger halves (mm.0 rows 0..2303, 2304..4607; mm.2 two halves of od rows)
 constexpr uint32_t T_F32 = 0, T_F16 = 1, T_Q8_0 = 8;
 constexpr size_t Q8_ROW_E = (size_t) E / 32 * 34;          // q8_0 row bytes for K = 1152
 constexpr size_t Q8_ROW_M = (size_t) MERGE_IN / 32 * 34;   // K = 4608
@@ -52,7 +52,7 @@ constexpr size_t SL_OUT = SL_QKV + (size_t) QKV * E * 2;
 constexpr size_t SL_UP = SL_OUT + (size_t) E * E * 2;
 constexpr size_t SL_DOWN = SL_UP + (size_t) FF * E * 2;
 constexpr size_t SL_LAYER = SL_DOWN + (size_t) E * FFP * 2;
-constexpr size_t SL_MERGER = (size_t) 2560 * MERGE_IN * 2;  // largest merger half
+constexpr size_t SL_MERGER = (size_t) 2560 * MERGE_IN * 2;  // largest merger half (mm.2 half at OUT = 5120, the widest)
 constexpr size_t SLOT_BYTES = SL_LAYER > SL_MERGER ? SL_LAYER : SL_MERGER;
 constexpr size_t RAW_LAYER_Q8 = (size_t) (QKV + E + FF) * Q8_ROW_E;
 constexpr size_t RAW_MERGER = (size_t) 2560 * Q8_ROW_M;
@@ -65,6 +65,7 @@ struct piece {
     size_t off = 0, bytes = 0, raw_off = 0, slot_off = 0;
     uint32_t type = 0;
     int64_t n = 0;   // elements
+    bool blob_read = false;   // f16 ffn_down: with resident weights the GEMM reads the blob directly (no slot copy)
 };
 struct job { std::vector<piece> pieces; };
 
@@ -120,6 +121,8 @@ struct encoder::impl {
     bool p2p_2d = true;                        // cudaMemcpy2DAsync between the GPUs works (else per-row peer copies)
     size_t out_h_bytes = 0;
     to_fp16_cuda_t q8_to16 = nullptr;
+    int od = OUT;                              // projection_dim: 5120 (Qwen3.8-27B) or 2560 (Qwen3.8-Flash-Next)
+    uint32_t wt = T_Q8_0;                      // type of the big matrices (qkv, out, up, mm.0, mm.2): Q8_0 or F16
 
     ~impl() {
         for (auto & K : rk) {
@@ -160,43 +163,54 @@ struct encoder::impl {
         g = std::make_unique<gguf_file>(o.mmproj);
         if (g->get_str("clip.projector_type", "") != "qwen3vl_merger")
             throw std::runtime_error("nvit: projector type is not qwen3vl_merger");
+        od = (int) g->get_int("clip.vision.projection_dim", 0);
         if (g->get_int("clip.vision.block_count", 0) != NL || g->get_int("clip.vision.embedding_length", 0) != E ||
             g->get_int("clip.vision.feed_forward_length", 0) != FF || g->get_int("clip.vision.attention.head_count", 0) != NH ||
-            g->get_int("clip.vision.projection_dim", 0) != OUT || g->get_int("clip.vision.patch_size", 0) != 16 ||
+            (od != 5120 && od != 2560 && od != 2048) || g->get_int("clip.vision.patch_size", 0) != 16 ||
             g->get_int("clip.vision.spatial_merge_size", 0) != 2)
-            throw std::runtime_error("nvit: unexpected vision hyper-parameters (only the Qwen3.8-27B mmproj is supported)");
+            throw std::runtime_error("nvit: unexpected vision hyper-parameters (supported: the Qwen3.8-27B and "
+                                     "Qwen3.8-Flash-Next mmproj, projection_dim 5120, 2560, or 2048)");
         eps = (float) g->get_float("clip.vision.attention.layer_norm_epsilon", 1e-6);
         q8_to16 = ggml_get_to_fp16_cuda(GGML_TYPE_Q8_0);
+        // the big matrices are all Q8_0 (27B mmproj) or all F16 (Flash-Next mmproj); ffn_down is F16 in both
+        {
+            const gguf_tensor * t0 = g->find(bn(0, "attn_qkv.weight"));
+            if (!t0) throw std::runtime_error("nvit: tensor missing from the mmproj: " + bn(0, "attn_qkv.weight"));
+            wt = t0->type;
+            if (wt != T_Q8_0 && wt != T_F16) throw std::runtime_error("nvit: big matrices must be Q8_0 or F16");
+        }
+        const size_t row_m = wt == T_Q8_0 ? Q8_ROW_M : (size_t) MERGE_IN * 2;   // bytes of one mm.0 / mm.2 row
 
-        // ---- raw blob: per layer [qkv q8][out q8][up q8][down f16 padded to 4352], then mm.0 q8, mm.2 q8 ----
+        // ---- raw blob: per layer [qkv][out][up] (q8 or f16) [down f16 padded to 4352], then mm.0, mm.2 ----
         size_t off = 0;
         jobs.resize(NJOB);
         struct src { const gguf_tensor * t; size_t off; bool pad_down; };
         std::vector<src> srcs;
         for (int il = 0; il < NL; ++il) {
             job & J = jobs[il];
-            const gguf_tensor * tq = T(bn(il, "attn_qkv.weight"), T_Q8_0, {E, QKV});
-            const gguf_tensor * to = T(bn(il, "attn_out.weight"), T_Q8_0, {E, E});
-            const gguf_tensor * tu = T(bn(il, "ffn_up.weight"), T_Q8_0, {E, FF});
+            const gguf_tensor * tq = T(bn(il, "attn_qkv.weight"), wt, {E, QKV});
+            const gguf_tensor * to = T(bn(il, "attn_out.weight"), wt, {E, E});
+            const gguf_tensor * tu = T(bn(il, "ffn_up.weight"), wt, {E, FF});
             const gguf_tensor * td = T(bn(il, "ffn_down.weight"), T_F16, {FF, E});
             size_t roff = 0;
             for (auto [t, so, n] : {std::tuple{tq, SL_QKV, (int64_t) QKV * E}, std::tuple{to, SL_OUT, (int64_t) E * E},
                                     std::tuple{tu, SL_UP, (int64_t) FF * E}}) {
                 piece p;
-                p.off = off; p.bytes = t->nbytes; p.raw_off = roff; p.slot_off = so; p.type = T_Q8_0; p.n = n;
+                p.off = off; p.bytes = t->nbytes; p.raw_off = roff; p.slot_off = so; p.type = wt; p.n = n;
                 J.pieces.push_back(p);
                 srcs.push_back({t, off, false});
                 off = al(off + t->nbytes);
-                roff = al(roff + t->nbytes);
+                if (wt == T_Q8_0) roff = al(roff + t->nbytes);   // f16 pieces skip the raw staging
             }
             piece p;
             p.off = off; p.bytes = (size_t) E * FFP * 2; p.slot_off = SL_DOWN; p.type = T_F16; p.n = (int64_t) E * FFP;
+            p.blob_read = true;
             J.pieces.push_back(p);
             srcs.push_back({td, off, true});
             off = al(off + p.bytes);
         }
-        const gguf_tensor * tm0 = T("mm.0.weight", T_Q8_0, {MERGE_IN, MERGE_IN});
-        const gguf_tensor * tm2 = T("mm.2.weight", T_Q8_0, {MERGE_IN, OUT});
+        const gguf_tensor * tm0 = T("mm.0.weight", wt, {MERGE_IN, MERGE_IN});
+        const gguf_tensor * tm2 = T("mm.2.weight", wt, {MERGE_IN, od});
         const size_t m0 = off;
         srcs.push_back({tm0, off, false});
         off = al(off + tm0->nbytes);
@@ -206,14 +220,14 @@ struct encoder::impl {
         blob_bytes = off;
         auto mjob = [&](job & J, size_t base, int64_t row0, int64_t rows) {
             piece p;
-            p.off = base + (size_t) row0 * Q8_ROW_M; p.bytes = (size_t) rows * Q8_ROW_M; p.raw_off = 0; p.slot_off = 0;
-            p.type = T_Q8_0; p.n = rows * MERGE_IN;
+            p.off = base + (size_t) row0 * row_m; p.bytes = (size_t) rows * row_m; p.raw_off = 0; p.slot_off = 0;
+            p.type = wt; p.n = rows * MERGE_IN;
             J.pieces.push_back(p);
         };
         mjob(jobs[NL + 0], m0, 0, 2304);
         mjob(jobs[NL + 1], m0, 2304, 2304);
-        mjob(jobs[NL + 2], m2, 0, 2560);
-        mjob(jobs[NL + 3], m2, 2560, 2560);
+        mjob(jobs[NL + 2], m2, 0, od / 2);
+        mjob(jobs[NL + 3], m2, od / 2, od / 2);
 
         // host copy of the blob (pinned when it stays on the host: the uploads read it directly)
         std::vector<uint8_t> tmp;
@@ -259,15 +273,23 @@ struct encoder::impl {
             lo[il * 8 + 7] = put(bn(il, "ffn_down.bias"), E);
         }
         const size_t o_post_w = put("v.post_ln.weight", E), o_post_b = put("v.post_ln.bias", E);
-        const size_t o_mm0_b = put("mm.0.bias", MERGE_IN), o_mm2_b = put("mm.2.bias", OUT);
+        const size_t o_mm0_b = put("mm.0.bias", MERGE_IN), o_mm2_b = put("mm.2.bias", od);
         const size_t o_pb = put("v.patch_embd.bias", E);
         // patch embedding: a still image is two identical temporal frames, conv(w0) + conv(w1) = conv(w0 + w1)
+        // (F32 in the 27B mmproj, F16 in Flash-Next's: summed in f32 either way)
         const size_t o_pw = sm.size();
         {
-            const gguf_tensor * w0 = T("v.patch_embd.weight", T_F32, {16, 16, 3, E});
-            const gguf_tensor * w1 = T("v.patch_embd.weight.1", T_F32, {16, 16, 3, E});
-            const float * a = (const float *) w0->data, * b = (const float *) w1->data;
-            for (int64_t i = 0; i < (int64_t) E * PATCH_K; ++i) sm.push_back(a[i] + b[i]);
+            const gguf_tensor * p0 = g->find("v.patch_embd.weight");
+            const uint32_t pt = p0 && p0->type == T_F16 ? T_F16 : T_F32;
+            const gguf_tensor * w0 = T("v.patch_embd.weight", pt, {16, 16, 3, E});
+            const gguf_tensor * w1 = T("v.patch_embd.weight.1", pt, {16, 16, 3, E});
+            for (int64_t i = 0; i < (int64_t) E * PATCH_K; ++i) {
+                if (pt == T_F32) {
+                    sm.push_back(((const float *) w0->data)[i] + ((const float *) w1->data)[i]);
+                } else {
+                    sm.push_back(__half2float(((const half *) w0->data)[i]) + __half2float(((const half *) w1->data)[i]));
+                }
+            }
             sm.resize(al(sm.size() * 4) / 4, 0.0f);
         }
         const size_t o_pos = sm.size();
@@ -430,7 +452,7 @@ encoder::encoder(const opts & o) : p_(new impl) {
 
 encoder::~encoder() = default;   // impl::~impl frees (also after a constructor that threw)
 
-int encoder::n_embd() const { return OUT; }
+int encoder::n_embd() const { return p_->od; }
 int encoder::n_ranks() const { return p_->R; }
 size_t encoder::scratch_bytes(int n_tokens) const { return p_->scratch_for(n_tokens); }
 size_t encoder::permanent_bytes(int r) const {
@@ -552,12 +574,12 @@ void encoder::impl::encode_oracle(const image & img, std::vector<float> & out, i
     sgemm(MERGE_IN, MERGE_IN, MERGE_IN, ln, MERGE_IN, big, MERGE_IN, NT);
     bias_gelu_f32(big, K.mm0_b, NT, MERGE_IN, s);
     wf32(m2);
-    sgemm(OUT, MERGE_IN, MERGE_IN, big, MERGE_IN, dout, OUT, NT);
-    add_bias(dout, K.mm2_b, NT, OUT, s);
+    sgemm(od, MERGE_IN, MERGE_IN, big, MERGE_IN, dout, od, NT);
+    add_bias(dout, K.mm2_b, NT, od, s);
     CK(cudaStreamSynchronize(s));
-    out.resize((size_t) NT * OUT);
+    out.resize((size_t) NT * od);
     CK(cudaMemcpy(out.data(), dout, out.size() * 4, cudaMemcpyDeviceToHost));
-    if (self.dump) self.dump("embd", NL + 1, NT, OUT, out.data());
+    if (self.dump) self.dump("embd", NL + 1, NT, od, out.data());
     for (void * p : allocs) cudaFree(p);
 }
 
@@ -623,14 +645,35 @@ void encoder::impl::encode(const image & img, std::vector<float> & out, int & tx
             else
                 fprintf(stderr, "nvit: lent scratch too small for this %d-token image (%.1f MiB per GPU needed, %.1f MiB "
                                 "offered): own scratch, freed after it\n", NT, LY.total / 1048576.0, offered / 1048576.0);
-            // not enough free VRAM for it: wait for the lender instead of failing (a busy lender returns its memory when
-            // its prefill ends); a lender whose memory is too small cannot help, nor can waiting beyond the limit
+            // Wait for the lender instead of failing (a busy lender returns its memory when its prefill ends). With the VRAM
+            // locked at startup (~200 MiB CUDA free per GPU) the own scratch (hundreds of MiB) can never fit, so while the
+            // lender is busy it is not even tried (no cudaMalloc polling, no new VRAM after the warm-up): only the lend
+            // gate is polled. The wait is bounded only by P100E_NVIT_SCRATCH_WAIT_S when the allocation CAN fit (default
+            // 600 s); when it cannot, the wait lasts as long as the prefill runs (safety limit
+            // P100E_NVIT_SCRATCH_WAIT_FIT_NO_S, default 3600 s, 0 = none). A lender whose memory is too small cannot help.
             static const double wait_s = getenv("P100E_NVIT_SCRATCH_WAIT_S") ? atof(getenv("P100E_NVIT_SCRATCH_WAIT_S")) : 600.0;
+            static const double wait_nofit_s = getenv("P100E_NVIT_SCRATCH_WAIT_NOFIT_S") ? atof(getenv("P100E_NVIT_SCRATCH_WAIT_NOFIT_S")) : 3600.0;
+            // false when some rank's free VRAM (plus a 64 MiB margin) cannot hold the scratch
+            auto fits = [&]() {
+                for (int r = 0; r < RA; ++r) {
+                    if (rk[r].own_bytes >= LY.total) continue;
+                    size_t fr = 0, tot = 0;
+                    if (cudaSetDevice(rk[r].dev) != cudaSuccess || cudaMemGetInfo(&fr, &tot) != cudaSuccess) {
+                        cudaGetLastError();
+                        return true;   // unknown: let the allocation decide
+                    }
+                    if (fr < LY.total + ((size_t) 64 << 20)) return false;
+                }
+                return true;
+            };
             const auto t0 = clk::now();
             bool said = false;
-            while (!alloc_own(RA, LY.total)) {
+            bool nofit = busy && !fits();
+            for (;;) {
+                if (!nofit && alloc_own(RA, LY.total)) break;
                 const double waited = std::chrono::duration<double>(clk::now() - t0).count();
-                if (!busy || waited > wait_s) {
+                const double limit = nofit ? wait_nofit_s : wait_s;
+                if (!busy || (limit > 0 && waited > limit)) {
                     free_own();
                     throw std::runtime_error("nvit::encode: not enough free VRAM for " + std::to_string(LY.total >> 20) +
                                              " MiB of scratch per GPU (" + (busy ? "the lender stayed busy for " +
@@ -638,10 +681,11 @@ void encoder::impl::encode(const image & img, std::vector<float> & out, int & tx
                 }
                 if (!said) {
                     fprintf(stderr, "nvit: not enough free VRAM for the own scratch (%.1f MiB per GPU): waiting for the "
-                                    "lender (up to %.0f s, P100E_NVIT_SCRATCH_WAIT_S)\n", LY.total / 1048576.0, wait_s);
+                                    "lender (%s)\n", LY.total / 1048576.0,
+                            nofit ? "until its prefill ends, it cannot fit" : "up to P100E_NVIT_SCRATCH_WAIT_S");
                     said = true;
                 }
-                std::this_thread::sleep_for(std::chrono::milliseconds(10));
+                std::this_thread::sleep_for(std::chrono::milliseconds(nofit ? 20 : 10));
                 if (try_lend()) {
                     borrow = &lent;
                     free_own();   // a rank that got its own part before the lend
@@ -705,7 +749,7 @@ void encoder::impl::encode(const image & img, std::vector<float> & out, int & tx
     }
     // pinned output staging, sized for max_tokens; an image above that gets a buffer of its own size, given back when
     // the encode returns (end of this function) or, after a throw, replaced here by the next encode: never pinned for good
-    const size_t out_bytes = (size_t) NT * OUT * 4, out_std = (size_t) o.max_tokens * OUT * 4;
+    const size_t out_bytes = (size_t) NT * od * 4, out_std = (size_t) o.max_tokens * od * 4;
     if (out_h_bytes < out_bytes || out_h_bytes > std::max(out_bytes, out_std)) {
         if (out_h) { CK(cudaFreeHost(out_h)); out_h = nullptr; out_h_bytes = 0; }
         out_h = (float *) hmalloc_pinned(std::max(out_bytes, out_std));
@@ -730,7 +774,9 @@ void encoder::impl::encode(const image & img, std::vector<float> & out, int & tx
             if (p.type == T_F16) {
                 if (o.host_weights)
                     CK(cudaMemcpyAsync((uint8_t *) K.slot[s] + p.slot_off, blob_host + p.off, p.bytes, cudaMemcpyHostToDevice, K.ws));
-                continue;   // resident: the GEMM reads the blob
+                else if (!p.blob_read)   // resident f16 matrix (F16 mmproj): into the slot the GEMM reads
+                    CK(cudaMemcpyAsync((uint8_t *) K.slot[s] + p.slot_off, K.blob_dev + p.off, p.bytes, cudaMemcpyDeviceToDevice, K.ws));
+                continue;   // resident ffn_down: the GEMM reads the blob
             }
             const uint8_t * src = K.blob_dev ? K.blob_dev + p.off : K.raw[s] + p.raw_off;
             if (o.host_weights) CK(cudaMemcpyAsync(K.raw[s] + p.raw_off, blob_host + p.off, p.bytes, cudaMemcpyHostToDevice, K.ws));
@@ -1011,16 +1057,17 @@ void encoder::impl::encode(const image & img, std::vector<float> & out, int & tx
             const int a = K.cb_[c], G = (K.cb_[c + 1] - a) / 4;
             float * y = K.y + (int64_t) a * FF;
             bias_gelu_prescale(y, MERGE_IN, K.mm0_b, G, MERGE_IN, MERGE_IN, K.x16 + (int64_t) a * FFP, MERGE_IN, K.cs_ + a, K.cs[c]);
-            float * outd = y;   // [G][5120], the mm.0 output is consumed
+            float * outd = y;   // [G][od], the mm.0 output is consumed
+            const int oh = od / 2;
             for (int h = 0; h < 2; ++h) {
                 const int j = NL + 2 + h;
                 CK(cudaStreamWaitEvent(K.cs[c], K.ev_w[j & 1], 0));
                 fast::fold_seg sg;
-                sg.w = wslot(K, j, 0); sg.y = outd + h * 2560; sg.ldy = OUT; sg.rows = 2560;
+                sg.w = wslot(K, j, 0); sg.y = outd + h * oh; sg.ldy = od; sg.rows = oh;
                 fast::fold_gemm(&sg, 1, K.x16 + (int64_t) a * FFP, MERGE_IN, K.cs_ + a, G, MERGE_IN, K.cs[c]);
             }
-            add_bias(outd, K.mm2_b, G, OUT, K.cs[c]);
-            CK(cudaMemcpyAsync(out_h + (size_t) (K.n0 + a) / 4 * OUT, outd, (size_t) G * OUT * 4, cudaMemcpyDeviceToHost, K.cs[c]));
+            add_bias(outd, K.mm2_b, G, od, K.cs[c]);
+            CK(cudaMemcpyAsync(out_h + (size_t) (K.n0 + a) / 4 * od, outd, (size_t) G * od * 4, cudaMemcpyDeviceToHost, K.cs[c]));
             CK(cudaEventRecord(K.ev_end[c], K.cs[c]));
         }
         for (int c = 1; c < K.nch; ++c) CK(cudaStreamWaitEvent(K.cs[0], K.ev_end[c], 0));
@@ -1032,12 +1079,12 @@ void encoder::impl::encode(const image & img, std::vector<float> & out, int & tx
             if (K.own) { CK(cudaSetDevice(K.dev)); CK(cudaFree(K.own)); K.own = nullptr; K.own_bytes = 0; }
         own_temp = false;
     }
-    out.resize((size_t) NT * OUT);
+    out.resize((size_t) NT * od);
     memcpy(out.data(), out_h, out_bytes);
     // staging grown past the max_tokens size by this image: back to the host now (the next encode pins the usual size)
     if (out_h_bytes > out_std) { CK(cudaFreeHost(out_h)); out_h = nullptr; out_h_bytes = 0; }
     if (img_h_bytes > img_std) { CK(cudaFreeHost(img_h)); img_h = nullptr; img_h_bytes = 0; }
-    if (dbg) self.dump("embd", NL + 1, NT, OUT, out.data());
+    if (dbg) self.dump("embd", NL + 1, NT, od, out.data());
     if (tm) {
         float a = 0, b = 0, c = 0;
         CK(cudaSetDevice(rk[0].dev));

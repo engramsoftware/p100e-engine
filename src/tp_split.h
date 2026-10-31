@@ -12,8 +12,8 @@
 //  - FFN: ffn_gate / ffn_up rows and ffn_down columns in blocks of ff_unit (256: one K-quant superblock)
 //  - vocab: output.weight rows in blocks of voc_unit (256 when the vocab allows: the fast GEMV / GEMM need n_out % 4)
 //  - MTP eh_proj: input columns of [enorm(embed) | hnorm(h)] (2E) in blocks of eh_unit; never weighted (it is small)
-// Equal weights and a dimension that divides by R: exactly dim / R per rank, the pre-'tp-uneven' split (R = 1, 2, 4 on
-// Qwen3.8-27B: the same slices, kernels and launches as before). Otherwise the units are apportioned by weight: the
+// Equal weights and a dimension that divides by R: exactly dim / R per rank, the even split (R = 1, 2, 4 on
+// Qwen3.8-27B: the same slices, kernels and launches). Otherwise the units are apportioned by weight: the
 // coarse dimensions (KV heads, k-head groups) by largest remainder of units x weight share, then the fine ones (FFN,
 // vocab blocks) so that every rank's parameter count lands on its weight share of the total (27B on 3 GPUs, equal
 // weights: KV 2/1/1, k heads 4/8/4, FFN 23/20/25 blocks, vocab 400/235/335 blocks = 8.54 G parameters each). The
@@ -60,7 +60,7 @@ struct tp_split {
     std::vector<tp_rank_dims> rk;
     std::vector<double> w;          // the weights used (normalised to sum R)
     bool weighted = false;          // explicit unequal weights
-    bool even = true;               // every range is dim / R (the pre-'tp-uneven' layout)
+    bool even = true;               // every range is dim / R (the even layout)
 
     // e.g. "KV heads 2/1/1, k heads 4/8/4, FFN 5888/5120/6400, vocab 102400/60160/85760, eh_proj columns 3584/3328/3328"
     std::string str() const {
@@ -146,7 +146,7 @@ inline tp_split tp_make_split(const tp_split_in & in) {
                          tp_range tp_rank_dims::*f) {
         std::vector<int64_t> cnt(R, 0);
         if ((equal || !weigh) && n % R == 0 && !(fill && !sp.even)) {
-            // the even split (bit-identical to the old dim / R layout); a fine dimension after an uneven coarse one
+            // the even split (bit-identical to the plain dim / R layout); a fine dimension after an uneven coarse one
             // still balances (equal shares there would keep the coarse imbalance)
             for (int r = 0; r < R; ++r) cnt[r] = n / R;
             if (weigh) for (int r = 0; r < R; ++r) load[r] += cost * (double) cnt[r] / unit;

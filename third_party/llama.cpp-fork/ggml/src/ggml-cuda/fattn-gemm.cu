@@ -7,7 +7,7 @@
 //   (pv2), c7b9fdac7 + 05aa500bb + cda08dde0 (bank-fixed SASS, fattn-fold-sass.h), 26fc1e193
 //   (masked-tile skip under a compact mask, GGML_CUDA_FA_GEMM_MINKV), 9f7b27a8f (I32 compact-mask
 //   reader only; the llama-side producer of that mask is NOT ported, see NOTES).
-// Adapted for this fork (p100-prefill):
+// Adapted for this fork:
 //   - GGML_CUDA_FA_GEMM and GGML_CUDA_FA_FOLD default OFF (Kmic: both on). With GGML_CUDA_FA_GEMM unset
 //     fattn.cu never calls into this file, so the default attention path is the one it was before.
 //   - the cuBLAS handle is not re-bound with cublasSetStream: ggml's handle is per (device, stream)
@@ -15,7 +15,7 @@
 //     to cuBLAS's default pool (matters under CUDA graph capture, GGML_P100_CUDA_GRAPHS=1).
 //   - the embedded sm_60 cubins are only tried on a cc 6.x device and never without the driver API
 //     (GGML_CUDA_NO_VMM builds do not link it); anything else runs the compiled kernels.
-//   - GGML_PF_TEST_ANY_ARCH=1 (test only) lets these kernels run on cc >= 7.0 (desktop GTX 1660).
+//   - GGML_PF_TEST_ANY_ARCH=1 (test only) lets these kernels run on cc >= 7.0 (for example a GTX 1660).
 //   - dropped Kmic's diagnostics and dev hooks (GGML_CUDA_FA_DUMP, _SPARSITY, _ORACLE_DELTA,
 //     _SASS_DIR); the fa_fold namespace itself is kept byte-identical so fattn-fold-sass.h matches it.
 //
@@ -1285,7 +1285,7 @@ static int ggml_cuda_fa_fold_env(const char * name, int def) {
 }
 
 // fa_fold_qk2 / fa_fold_pv2 through their register-bank-fixed SASS (fattn-fold-sass.h, built from the
-// fa_fold namespace by p100-handoff/tools/sass-gemm/facubin.py; bit-identical, only register names
+// fa_fold namespace by the sass-gemm facubin.py; bit-identical, only register names
 // differ). Loaded once per device; false (run the compiled kernel) if unavailable or GGML_CUDA_FA_SASS=0.
 // Adapted: tried only on a cc 6.x device (the cubins are sm_60 code), never in a GGML_CUDA_NO_VMM build (no
 // driver API linked), and without Kmic's GGML_CUDA_FA_SASS_DIR development loader. The module is loaded on the
@@ -1709,14 +1709,14 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
                 // accumulation of k=256 terms with an fp16 one, measured at ~9.7e-3 mean
                 // relative error per logit against upstream's ~2.4e-3 (4x worse).
                 //
-                // Fixed since, both free:
+                // Both handled, both free:
                 //   - Q is pre-scaled by scale*0.25 in fattn_gemm_q_to_f16, restoring the 64x
                 //     of fp16 overflow headroom upstream buys at fattn-tile.cuh:932-937; the
                 //     softmax multiplies back by 4. This had to go in the conversion, not into
                 //     cuBLAS `alpha`, because alpha is applied AFTER the accumulation and
-                //     cannot stop a partial sum from overflowing. Before the fix the fp16
-                //     accumulator went non-finite MORE often than the true dot product
-                //     overflowed (37 vs 24 per 200k at element RMS 32), and an inf logit
+                //     cannot stop a partial sum from overflowing. Without it the fp16
+                //     accumulator goes non-finite MORE often than the true dot product
+                //     overflows (37 vs 24 per 200k at element RMS 32), and an inf logit
                 //     reaches expf(inf - inf) = NaN.
                 //   - FATTN_KQ_MAX_OFFSET is added to the running max, as in tile, vec and
                 //     mma, restoring 8x of headroom for the f16 probabilities and Otmp.

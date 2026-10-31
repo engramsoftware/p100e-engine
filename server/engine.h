@@ -33,6 +33,7 @@ struct engine_info {
     int n_embd = 0;
     int n_ctx = 0;          // max tokens per sequence (positions)
     int n_ubatch = 0;       // prompt chunk the engine runs in one forward
+    int n_prompt_call = 0;  // text prompt rows worth one prefill() call (0 = n_ubatch; P100E_PF_GEMM_ROWS: several ubatches)
     int n_seq_max = 1;      // sequences that can be open at once
     int n_draft_max = 0;    // MTP draft tokens per step (0: no draft head)
     int n_rows_max = 1 << 30;   // rows of one decode() call over all sequences (tokens + drafts); the caller trims drafts
@@ -109,7 +110,11 @@ public:
     }
     // cache statistics for /metrics and the log (zeros without a cache)
     struct cache_stats { int entries = 0, offloaded = 0, ckpts = 0; int64_t hits = 0, misses = 0, rows_reused = 0;
-                         size_t host_bytes = 0; int64_t pool_tokens = 0, free_tokens = 0; };
+                         size_t host_bytes = 0; int64_t pool_tokens = 0, free_tokens = 0;
+                         // disk tier (--p100e-cache-dir): entries on disk, their bytes, entries written / read back /
+                         // failed writes or reads
+                         int disk_entries = 0; size_t disk_bytes = 0; int64_t disk_spills = 0, disk_hits = 0,
+                         disk_fails = 0; };
     virtual cache_stats cstats() const { return {}; }
 
     // append prompt tokens (any count; runs n_ubatch chunks). want_logits: out.logits = [1][n_vocab] of the last row,
@@ -158,6 +163,16 @@ public:
     struct lent_mem { int dev = -1; void * p = nullptr; size_t bytes = 0; std::shared_ptr<void> lease; };
     virtual bool can_lend() const { return false; }
     virtual std::vector<lent_mem> lend_scratch() { return {}; }
+
+    // startup warm-up and VRAM lock (engine_tp: the longest prefill call, decode / MTP
+    // verify T = 1..4 with rollback, drafts, checkpoint save + restore, offload + restore, image rows on every state
+    // slot, batched steps when n_seq > 1; engine_fn: vram lock): run every
+    // path once at its largest size, drop everything it cached, reset the state to what a fresh load has, then lock
+    // VRAM: later device allocations and free-memory drops are logged (P100E_ALLOC_GUARD). text: ordinary text tokens
+    // (cycled); image: one image piece (max size) or empty.
+    struct warmup_in { std::vector<int32_t> text; std::vector<prompt_piece> image; };
+    virtual void warmup(const warmup_in & w) { (void) w; }
+    virtual std::vector<std::string> vram_report() const { return {}; }   // one line per GPU (budget + free)
 };
 
 struct engine_tp_params {
@@ -176,6 +191,9 @@ struct engine_tp_params {
     std::vector<int32_t> split_tokens;   // a message start (e.g. <|im_start|>): checkpoint positions
     size_t host_budget_mb = 20480;  // pinned host RAM: offloaded cache entries + checkpoints
     size_t ckpt_budget_mb = 8192;   // of which checkpoints at most
+    std::string cache_dir;          // disk tier: idle entries the host budget cannot hold are written here (and listed
+                                    //   again at startup) instead of dropped; empty = off
+    size_t cache_disk_mb = 65536;   // the disk tier's size cap (least recently used files deleted past it)
     int64_t pool_tokens = -1;       // KV pool positions shared by all sequences; < 0: free VRAM after the reserves
     std::vector<size_t> reserve_mb; // per GPU kept free (empty: 1024 MiB on the last GPU, the vision encoder)
     int64_t margin_mb = -1;         // plus this on every GPU (transient allocations; < 0: tp_model's default 512)
@@ -184,20 +202,47 @@ struct engine_tp_params {
 // multi-sequence tensor-parallel engine (tp_model sequences + tp_mtp, prompt cache); throws on load failure
 std::unique_ptr<engine> make_engine_tp(const engine_tp_params & p);
 
-// Flash-Next (src/fn_model.h): one sequence, hot Q4 experts resident per GPU, the rest streamed from host RAM, QSA
+// Flash-Next (src/fn_model.h): n_seq time-sliced sequences (docs/FN_MULTICHAT.md piece 3), hot Q4 experts resident per GPU, the rest streamed from host RAM, QSA
 // sparse attention, MTP drafts. Env switches (P100E_FN_*) as p100e-fn-run; kv type by P100E_FN_KV (q8 above 32K).
 struct engine_fn_params {
     std::string model_path;
     std::vector<int> devices{0, 1};
-    int n_ctx = 4096;
+    int n_ctx = 4096;               // per sequence
+    int n_seq = 1;                  // sequences open at once (the server's -np): fn_model slots, one forward per sequence
+                                    //   per decode step; 1 = the single-sequence engine (nothing extra allocated). Not with
+                                    //   pipe_nodes or rexp_listen
     int max_t = 512;                // prefill chunk (rows per forward; activation buffers ~1 MB per row)
     int hot_per_rank = 72;          // GPU-resident experts per layer per GPU (-1: the file's hot set split evenly)
     int mtp_k = 3;                  // drafts per step (0: the draft block is not loaded)
+    int lookup_max = 0;             // prompt-lookup drafts per step (server/fn_lookup.h; 0 = off, needs mtp_k > 0)
     // hybrid pipeline: this server is node 1 (the driver: layers [k, L) + head + draft block); node 0
     // serves layers [0, k) with `p100e-fn-run <model> --net-nodes a,b --net-node 0 --pipe-layers k ...`
     std::vector<std::string> pipe_nodes;   // "host:port" of node 0 and node 1 (empty: one process)
     int pipe_layers = 0;                   // k, -1 = auto
     std::vector<int> rank_slots;           // resident expert slots per local GPU (-1 = auto: fill the GPU); empty = hot_per_rank
+    // remote expert tier: this server is node 0 and waits here for `p100e-fn-expert-server --connect`
+    std::string rexp_listen;               // "host:port" (empty: off)
+    int rexp_max_t = -1;                   // forwards of at most N rows use node 1 (-1: fn_model's default)
+    int rexp_connect_s = -1;               // how long to wait for node 1 (-1: fn_model's default)
+    bool rexp_sum = false;                 // per-row sums back (fewer bytes, not bit-equal)
+    // conversation checkpoints: the recurrent state in host RAM at the last ckpt_tail message starts, every ckpt_every
+    // rows and before the prompt's last row; a request resumes from the deepest one inside its shared prefix
+    bool cache = true;
+    int ckpt_tail = 4;
+    int ckpt_every = 8192;
+    std::vector<int32_t> split_tokens;     // a message start (e.g. <|im_start|>)
+    size_t ckpt_budget_mb = 8192;          // 0 turns the checkpoints off (the conversation cache budget below is the size)
+    // conversation cache (server/fn_conv_cache.h): checkpoints + parked attention rows of up to
+    // conv_cache_n conversations in host RAM within conv_cache_mb (-1: P100E_FN_CONV_CACHE_MIB, else half the RAM free
+    // after the load above the RAM reserve, at most 8192; 0 = off); conv_cache_n <= 0: P100E_FN_CONV_CACHE_N, else 4
+    int64_t conv_cache_mb = -1;
+    int conv_cache_n = 0;
+    int layer_limit = -1;                 // debug: first N layers + the draft block (tests)
+    // VRAM lock: VRAM per device (same order as devices) that the byte plan leaves to others (the
+    // vision encoder loads after the model), and the free VRAM auto slots (-1) leave after everything (MiB; -1: the
+    // plan's margin only). The prompt buffers of a layer-major prompt are taken at load (fn_model::opts::prompt_rows).
+    std::vector<int64_t> vram_reserve_mb;
+    int64_t free_target_mb = -1;
 };
 std::unique_ptr<engine> make_engine_fn(const engine_fn_params & p);
 

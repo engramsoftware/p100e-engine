@@ -2143,7 +2143,7 @@ static bool ggml_cuda_pf_mm_out_f16_exact(const ggml_tensor * t, const int cc) {
         return false;
     }
     if (ggml_cuda_gemm_fold_out_not_f16(cc, src0, src1, t)) {
-        return false; // pf-gemm fold: GGML_CUDA_GEMM_FOLD=1 writes fp32, below MINROWS it runs COMPUTE_32F (REVIEW-ALL B3)
+        return false; // pf-gemm fold: GGML_CUDA_GEMM_FOLD=1 writes fp32, below MINROWS it runs COMPUTE_32F
     }
     return true;
 }

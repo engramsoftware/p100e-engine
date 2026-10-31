@@ -6,6 +6,7 @@
 #include <cuda_fp16.h>
 
 #include <cstdio>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace p100e::qsa {
@@ -71,6 +72,10 @@ constexpr int SEL_MAX_K = 1024;   // top_k / ratio + 1 <= this
 
 // one block per row: radix select of the K largest keys (4 passes of 8 bits over the NB scores, lower index wins ties),
 // then the cell list. smem: hist[256], list[SEL_MAX_K], scan storage
+// SORT (P100E_FN_QSA_SORT=1): the chosen blocks in block order (the partial one stays last) instead of the order the
+// atomicAdd below hands out slots in, which varies run to run (the known QSA nondeterminism: same cells, different
+// summation order in the attention)
+template <bool SORT>
 __global__ void __launch_bounds__(SEL_THREADS) select_k(const float * c, int NB, const int32_t * pos, int ratio, int W, int32_t * sel, int32_t * seln) {
     typedef cub::BlockScan<int, SEL_THREADS> Scan;
     __shared__ typename Scan::TempStorage scan_tmp;
@@ -139,6 +144,18 @@ __global__ void __launch_bounds__(SEL_THREADS) select_k(const float * c, int NB,
         const int tmp = list[K - 1]; list[K - 1] = list[at]; list[at] = tmp;
     }
     __syncthreads();
+    if (SORT) {   // rank sort of list[0, K - 1) (distinct blocks)
+        __shared__ int sorted[SEL_MAX_K];
+        for (int i = tid; i < K - 1; i += SEL_THREADS) {
+            const int v = list[i];
+            int r = 0;
+            for (int j = 0; j < K - 1; ++j) r += list[j] < v;
+            sorted[r] = v;
+        }
+        __syncthreads();
+        for (int i = tid; i < K - 1; i += SEL_THREADS) list[i] = sorted[i];
+        __syncthreads();
+    }
     for (int i = tid; i < K * ratio; i += SEL_THREADS) {
         const int m = i / ratio, r = i % ratio;
         if (m == K - 1 && r >= rem) continue;
@@ -148,7 +165,9 @@ __global__ void __launch_bounds__(SEL_THREADS) select_k(const float * c, int NB,
 }
 void select(const float * c, int NB, const int32_t * pos, int m, int ratio, int W, int32_t * sel, int32_t * seln, cudaStream_t s) {
     if ((W + ratio - 1) / ratio + 1 > SEL_MAX_K) throw std::runtime_error("qsa: top_k too large for select_k");
-    select_k<<<m, SEL_THREADS, 0, s>>>(c, NB, pos, ratio, W, sel, seln);
+    static const bool sort = getenv("P100E_FN_QSA_SORT") && atoi(getenv("P100E_FN_QSA_SORT")) != 0;
+    if (sort) select_k<true><<<m, SEL_THREADS, 0, s>>>(c, NB, pos, ratio, W, sel, seln);
+    else select_k<false><<<m, SEL_THREADS, 0, s>>>(c, NB, pos, ratio, W, sel, seln);
 }
 
 constexpr int ATT_HB = 4;   // q heads per block (one K/V read serves them)
@@ -196,14 +215,21 @@ template <> struct kvrow<2> {
 };
 
 // block per (head group, query row); 256 threads = 8 warps; smem: sc[HB][W] + qs[HB][D]
-template <int D, int MODE>
-__global__ void __launch_bounds__(256) attn_gather_k(const float * q, const char * kc, const char * vc, const int32_t * sel, const int32_t * seln,
-                                                     float * out, int Hq, int Hkv, int W, float scale) {
+// ST (KV streaming): sel holds resolved rows (>= 0 cache row of kc / vc, < 0 host row ~r of kh / vh), else cells of kc / vc
+template <bool ST>
+static __device__ __forceinline__ const char * kv_row_ptr(const char * c, const char * h, int32_t r, int Hkv, int hk, size_t RB) {
+    if (!ST || r >= 0) return c + ((size_t) r * Hkv + hk) * RB;
+    return h + ((size_t) (~r) * Hkv + hk) * RB;
+}
+template <int D, int MODE, bool ST>
+__global__ void __launch_bounds__(256) attn_gather_k(const float * q, const char * kc, const char * vc, const char * kh, const char * vh,
+                                                     const int32_t * sel, const int32_t * seln, float * out, int Hq, int Hkv, int W, float scale) {
     constexpr size_t RB = kvrow<MODE>::bytes(D);
     extern __shared__ float smem[];
     float * sc = smem;                      // [HB][W]
     float * qs = smem + (size_t) ATT_HB * W; // [HB][D]
     __shared__ float red[2][8];
+    __shared__ int32_t scells[64];
     const int t = blockIdx.y, h0 = blockIdx.x * ATT_HB;
     const int nh = min(ATT_HB, Hq - h0);
     const int G = Hq / Hkv, hk = h0 / G;
@@ -212,18 +238,36 @@ __global__ void __launch_bounds__(256) attn_gather_k(const float * q, const char
     const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
     for (int i = tid; i < nh * D; i += 256) qs[i] = q[((size_t) t * Hq + h0) * D + i];
     __syncthreads();
-    // scores: warp per cell, lane owns dims [lane*8, lane*8+8)
-    for (int j = warp; j < n; j += 8) {
-        float kr[8];
-        kvrow<MODE>::load8(kc + ((size_t) cells[j] * Hkv + hk) * RB, lane * 8, kr);
-        for (int hh = 0; hh < nh; ++hh) {
-            const float * qr = qs + hh * D + lane * 8;
-            float d = kr[0] * qr[0] + kr[1] * qr[1] + kr[2] * qr[2] + kr[3] * qr[3] + kr[4] * qr[4] + kr[5] * qr[5] + kr[6] * qr[6] + kr[7] * qr[7];
-            d = warp_sum(d);
-            if (lane == 0) sc[hh * W + j] = d * scale;
+    // Register-cache each lane's 8 query dims across all ATT_HB heads (avoids 8x smem LDS per cell)
+    float qreg[ATT_HB][8];
+#pragma unroll
+    for (int hh = 0; hh < ATT_HB; ++hh) {
+        if (hh < nh) {
+            const float4 * qp = reinterpret_cast<const float4 *>(qs + hh * D + lane * 8);
+            const float4 a = qp[0], b = qp[1];
+            qreg[hh][0] = a.x; qreg[hh][1] = a.y; qreg[hh][2] = a.z; qreg[hh][3] = a.w;
+            qreg[hh][4] = b.x; qreg[hh][5] = b.y; qreg[hh][6] = b.z; qreg[hh][7] = b.w;
         }
     }
-    __syncthreads();
+    // scores: warp per cell, lane owns dims [lane*8, lane*8+8); exact same dot order
+    for (int j0 = 0; j0 < n; j0 += 64) {
+        const int jc = min(64, n - j0);
+        if (tid < jc) scells[tid] = cells[j0 + tid];
+        __syncthreads();
+        for (int jj = warp; jj < jc; jj += 8) {
+            float kr[8];
+            kvrow<MODE>::load8(kv_row_ptr<ST>(kc, kh, scells[jj], Hkv, hk, RB), lane * 8, kr);
+#pragma unroll
+            for (int hh = 0; hh < ATT_HB; ++hh) {
+                if (hh >= nh) break;
+                float d = kr[0] * qreg[hh][0] + kr[1] * qreg[hh][1] + kr[2] * qreg[hh][2] + kr[3] * qreg[hh][3]
+                        + kr[4] * qreg[hh][4] + kr[5] * qreg[hh][5] + kr[6] * qreg[hh][6] + kr[7] * qreg[hh][7];
+                d = warp_sum(d);
+                if (lane == 0) sc[hh * W + j0 + jj] = d * scale;
+            }
+        }
+        __syncthreads();
+    }
     // softmax per head
     float inv[ATT_HB];
     for (int hh = 0; hh < nh; ++hh) {
@@ -245,34 +289,286 @@ __global__ void __launch_bounds__(256) attn_gather_k(const float * q, const char
         inv[hh] = 1.0f / den;
         __syncthreads();
     }
-    // output: thread per dim (D == 256), all heads
+    // output: thread per dim (D == 256), 4-way pipelined V loads with smem-staged cells;
+    // exact same sequential accumulation order j = 0..n-1 (100% bit-identical)
     float acc[ATT_HB] = {0.0f, 0.0f, 0.0f, 0.0f};
-    for (int j = 0; j < n; ++j) {
-        const float v = kvrow<MODE>::one(vc + ((size_t) cells[j] * Hkv + hk) * RB, tid);
-        for (int hh = 0; hh < ATT_HB; ++hh) acc[hh] += sc[hh * W + j] * v;
+    for (int j0 = 0; j0 < n; j0 += 64) {
+        const int jc = min(64, n - j0);
+        if (tid < jc) scells[tid] = cells[j0 + tid];
+        __syncthreads();
+        int jj = 0;
+        for (; jj + 4 <= jc; jj += 4) {
+            const float v0 = kvrow<MODE>::one(kv_row_ptr<ST>(vc, vh, scells[jj + 0], Hkv, hk, RB), tid);
+            const float v1 = kvrow<MODE>::one(kv_row_ptr<ST>(vc, vh, scells[jj + 1], Hkv, hk, RB), tid);
+            const float v2 = kvrow<MODE>::one(kv_row_ptr<ST>(vc, vh, scells[jj + 2], Hkv, hk, RB), tid);
+            const float v3 = kvrow<MODE>::one(kv_row_ptr<ST>(vc, vh, scells[jj + 3], Hkv, hk, RB), tid);
+#pragma unroll
+            for (int hh = 0; hh < ATT_HB; ++hh) {
+                const float * sp = sc + hh * W + j0 + jj;
+                acc[hh] += sp[0] * v0;
+                acc[hh] += sp[1] * v1;
+                acc[hh] += sp[2] * v2;
+                acc[hh] += sp[3] * v3;
+            }
+        }
+        for (; jj < jc; ++jj) {
+            const float v = kvrow<MODE>::one(kv_row_ptr<ST>(vc, vh, scells[jj], Hkv, hk, RB), tid);
+#pragma unroll
+            for (int hh = 0; hh < ATT_HB; ++hh) acc[hh] += sc[hh * W + j0 + jj] * v;
+        }
+        __syncthreads();
     }
     for (int hh = 0; hh < nh; ++hh) out[((size_t) t * Hq + h0 + hh) * D + tid] = acc[hh] * inv[hh];
 }
 
-void attention(const float * q, const void * kc, const void * vc, int kv_mode, const int32_t * sel, const int32_t * seln, float * out,
-               int T, int Hq, int Hkv, int D, int W, float scale, cudaStream_t s) {
+// P100E_FN_QSA_SPLIT=1: decode / verify rows (T <= SPLIT_MAX_T) split over the selected cells.
+// attn_gather_k runs one block per (4 heads, row) = 12 blocks per verify on a P100 rank, and its output loop walks
+// all ~2051 V rows serially per thread (latency bound). Here block (head group, row, split) takes SPLIT_C cells: scores
+// warp per cell (as attn_gather_k), a local max / sum, then the V rows warp per cell too (lane = 8 dims, 4 heads in
+// registers), the 8 warps summed in shared memory; a partial (max, sum, acc[D]) per (row, head, split) goes to a
+// scratch buffer and attn_split_combine_k merges the splits (online softmax). Not bit-identical to attn_gather_k
+// (other summation order; f32).
+constexpr int SPLIT_C = 128, SPLIT_MAX_T = 8;
+template <int D, int MODE, bool ST>
+__global__ void __launch_bounds__(256) attn_split_k(const float * q, const char * kc, const char * vc, const char * kh, const char * vh,
+                                                    const int32_t * sel, const int32_t * seln, float * part, int Hq, int Hkv, int W, int NS, float scale) {
+    constexpr size_t RB = kvrow<MODE>::bytes(D);
+    __shared__ float qs[ATT_HB][D];
+    __shared__ float sc[ATT_HB][SPLIT_C];
+    __shared__ float red[8][D];   // one head's V partial sums of the 8 warps (heads in turn: 15 KB smem in all)
+    __shared__ float mloc[ATT_HB], lloc[ATT_HB];
+    __shared__ int32_t rows[SPLIT_C];
+    const int t = blockIdx.y, h0 = blockIdx.x * ATT_HB, sp = blockIdx.z;
+    const int nh = min(ATT_HB, Hq - h0);
+    const int G = Hq / Hkv, hk = h0 / G;
+    const int n = seln[t], j0 = sp * SPLIT_C, nc = max(0, min(SPLIT_C, n - j0));
+    const int tid = threadIdx.x, warp = tid >> 5, lane = tid & 31;
+    float * P = part + (((size_t) t * Hq + h0) * NS + sp) * (D + 2);   // [head][split][D + 2]: acc[D], max, sum
+    const size_t hstride = (size_t) NS * (D + 2);
+    if (nc == 0) {
+        if (tid < nh) { P[tid * hstride + D] = -INFINITY; P[tid * hstride + D + 1] = 0.0f; }
+        return;
+    }
+    for (int i = tid; i < nh * D; i += 256) qs[i / D][i % D] = q[((size_t) t * Hq + h0) * D + i];
+    for (int i = tid; i < nc; i += 256) rows[i] = sel[(size_t) t * W + j0 + i];
+    __syncthreads();
+    for (int j = warp; j < nc; j += 8) {
+        float kr[8];
+        kvrow<MODE>::load8(kv_row_ptr<ST>(kc, kh, rows[j], Hkv, hk, RB), lane * 8, kr);
+        for (int hh = 0; hh < ATT_HB; ++hh) {
+            const float * qr = &qs[hh][lane * 8];
+            float d = kr[0] * qr[0] + kr[1] * qr[1] + kr[2] * qr[2] + kr[3] * qr[3] + kr[4] * qr[4] + kr[5] * qr[5] + kr[6] * qr[6] + kr[7] * qr[7];
+            d = warp_sum(d);
+            if (lane == 0) sc[hh][j] = d * scale;
+        }
+    }
+    __syncthreads();
+    if (warp < ATT_HB) {   // warp hh: max and exp-sum of head hh over the chunk
+        const int hh = warp;
+        float mx = -INFINITY;
+        for (int j = lane; j < nc; j += 32) mx = fmaxf(mx, sc[hh][j]);
+        for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffffu, mx, o));
+        float l = 0.0f;
+        for (int j = lane; j < nc; j += 32) { const float e = expf(sc[hh][j] - mx); sc[hh][j] = e; l += e; }
+        l = warp_sum(l);
+        if (lane == 0) { mloc[hh] = mx; lloc[hh] = l; }
+    }
+    __syncthreads();
+    float acc[ATT_HB][8];
+    for (int hh = 0; hh < ATT_HB; ++hh) for (int i = 0; i < 8; ++i) acc[hh][i] = 0.0f;
+    for (int j = warp; j < nc; j += 8) {
+        float vr[8];
+        kvrow<MODE>::load8(kv_row_ptr<ST>(vc, vh, rows[j], Hkv, hk, RB), lane * 8, vr);
+        for (int hh = 0; hh < ATT_HB; ++hh) { const float p = sc[hh][j]; for (int i = 0; i < 8; ++i) acc[hh][i] += p * vr[i]; }
+    }
+    for (int hh = 0; hh < nh; ++hh) {   // thread per dim
+        for (int i = 0; i < 8; ++i) red[warp][lane * 8 + i] = acc[hh][i];
+        __syncthreads();
+        float a = 0.0f;
+        for (int w = 0; w < 8; ++w) a += red[w][tid];
+        P[hh * hstride + tid] = a;
+        __syncthreads();
+    }
+    if (tid < nh) { P[tid * hstride + D] = mloc[tid]; P[tid * hstride + D + 1] = lloc[tid]; }
+}
+// grid (Hq, T), thread per dim: merge the NS partials of (row, head)
+template <int D>
+__global__ void __launch_bounds__(256) attn_split_combine_k(const float * part, float * out, int Hq, int NS) {
+    const int h = blockIdx.x, t = blockIdx.y, d = threadIdx.x;
+    const float * P = part + ((size_t) t * Hq + h) * NS * (D + 2);
+    float M = -INFINITY;
+    for (int s = 0; s < NS; ++s) M = fmaxf(M, P[(size_t) s * (D + 2) + D]);
+    float num = 0.0f, den = 0.0f;
+    for (int s = 0; s < NS; ++s) {
+        const float * Ps = P + (size_t) s * (D + 2);
+        const float m = Ps[D];
+        if (m == -INFINITY) continue;
+        const float w = expf(m - M);
+        num += w * Ps[d]; den += w * Ps[D + 1];
+    }
+    out[((size_t) t * Hq + h) * D + d] = num / den;
+}
+static int g_split = -1, g_dedup = -1;   // -1: from the environment at first use
+static bool env_on(const char * n) { return getenv(n) && atoi(getenv(n)) != 0; }
+bool split_enabled() { if (g_split < 0) g_split = env_on("P100E_FN_QSA_SPLIT"); return g_split != 0; }
+bool dedup_enabled() { if (g_dedup < 0) g_dedup = env_on("P100E_FN_KV_DEDUP"); return g_dedup != 0; }
+void set_split(bool on) { g_split = on; }
+void set_dedup(bool on) { g_dedup = on; }
+static bool split_on() { return split_enabled(); }
+// per device scratch for the partials (grown on demand; decode / verify shapes only)
+static float * split_scratch(size_t floats) {
+    static float * buf[16] = {}; static size_t cap[16] = {};
+    int dev = 0; QCK(cudaGetDevice(&dev));
+    if (dev < 0 || dev >= 16) throw std::runtime_error("qsa: device id out of range for the split scratch");
+    if (cap[dev] < floats) {
+        if (buf[dev]) QCK(cudaFree(buf[dev]));
+        QCK(cudaMalloc(&buf[dev], floats * 4));
+        cap[dev] = floats;
+    }
+    return buf[dev];
+}
+
+template <bool ST>
+static void attention_t(const float * q, const void * kc, const void * vc, const void * kh, const void * vh, int kv_mode, const int32_t * sel,
+                        const int32_t * seln, float * out, int T, int Hq, int Hkv, int D, int W, float scale, cudaStream_t s) {
     if (D != 256) throw std::runtime_error("qsa: attention needs head dim 256");
     if ((Hq / Hkv) % ATT_HB != 0) throw std::runtime_error("qsa: q heads per kv head must be a multiple of 4");
     const size_t smem = (size_t) ATT_HB * (W + D) * sizeof(float);
     static bool attr = false;
     if (!attr) {
-        QCK(cudaFuncSetAttribute(attn_gather_k<256, 0>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
-        QCK(cudaFuncSetAttribute(attn_gather_k<256, 1>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
-        QCK(cudaFuncSetAttribute(attn_gather_k<256, 2>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
+        QCK(cudaFuncSetAttribute(attn_gather_k<256, 0, ST>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
+        QCK(cudaFuncSetAttribute(attn_gather_k<256, 1, ST>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
+        QCK(cudaFuncSetAttribute(attn_gather_k<256, 2, ST>, cudaFuncAttributeMaxDynamicSharedMemorySize, (int) smem));
         attr = true;
     }
     const dim3 grid((Hq + ATT_HB - 1) / ATT_HB, T);
-    const char * k = (const char *) kc, * v = (const char *) vc;
-    switch (kv_mode) {
-        case 0:  attn_gather_k<256, 0><<<grid, 256, smem, s>>>(q, k, v, sel, seln, out, Hq, Hkv, W, scale); break;
-        case 1:  attn_gather_k<256, 1><<<grid, 256, smem, s>>>(q, k, v, sel, seln, out, Hq, Hkv, W, scale); break;
-        default: attn_gather_k<256, 2><<<grid, 256, smem, s>>>(q, k, v, sel, seln, out, Hq, Hkv, W, scale); break;
+    const char * k = (const char *) kc, * v = (const char *) vc, * hk = (const char *) kh, * hv = (const char *) vh;
+    if (split_on() && T <= SPLIT_MAX_T) {   // P100E_FN_QSA_SPLIT
+        const int NS = (W + SPLIT_C - 1) / SPLIT_C;
+        float * part = split_scratch((size_t) T * Hq * NS * (D + 2));
+        const dim3 g3(grid.x, T, NS);
+        switch (kv_mode) {
+            case 0:  attn_split_k<256, 0, ST><<<g3, 256, 0, s>>>(q, k, v, hk, hv, sel, seln, part, Hq, Hkv, W, NS, scale); break;
+            case 1:  attn_split_k<256, 1, ST><<<g3, 256, 0, s>>>(q, k, v, hk, hv, sel, seln, part, Hq, Hkv, W, NS, scale); break;
+            default: attn_split_k<256, 2, ST><<<g3, 256, 0, s>>>(q, k, v, hk, hv, sel, seln, part, Hq, Hkv, W, NS, scale); break;
+        }
+        attn_split_combine_k<256><<<dim3(Hq, T), 256, 0, s>>>(part, out, Hq, NS);
+        return;
     }
+    switch (kv_mode) {
+        case 0:  attn_gather_k<256, 0, ST><<<grid, 256, smem, s>>>(q, k, v, hk, hv, sel, seln, out, Hq, Hkv, W, scale); break;
+        case 1:  attn_gather_k<256, 1, ST><<<grid, 256, smem, s>>>(q, k, v, hk, hv, sel, seln, out, Hq, Hkv, W, scale); break;
+        default: attn_gather_k<256, 2, ST><<<grid, 256, smem, s>>>(q, k, v, hk, hv, sel, seln, out, Hq, Hkv, W, scale); break;
+    }
+}
+void attention(const float * q, const void * kc, const void * vc, int kv_mode, const int32_t * sel, const int32_t * seln, float * out,
+               int T, int Hq, int Hkv, int D, int W, float scale, cudaStream_t s) {
+    attention_t<false>(q, kc, vc, nullptr, nullptr, kv_mode, sel, seln, out, T, Hq, Hkv, D, W, scale, s);
+}
+void attention_stream(const float * q, const void * kc, const void * vc, const void * kh, const void * vh, int kv_mode, const int32_t * rsel,
+                      const int32_t * seln, float * out, int T, int Hq, int Hkv, int D, int W, float scale, cudaStream_t s) {
+    attention_t<true>(q, kc, vc, kh, vh, kv_mode, rsel, seln, out, T, Hq, Hkv, D, W, scale, s);
+}
+
+// ---- KV streaming (fn_qsa.cuh): memory-bound copies with 16-byte loads / stores (cell_bytes % 16 == 0) ----
+// grid (jobs, 2 = K / V): a block copies its job's `ratio` rows host -> cache; block (0, 0) thread 0 applies the table
+// updates in job order (one thread: a later job may take a block an earlier job placed)
+__global__ void kv_fill_k(const kv_fill_list L, const uint4 * kh, const uint4 * vh, uint4 * kc, uint4 * vc, int32_t * bslot, int ratio, int cell16) {
+    const kv_fill_job & J = L.j[blockIdx.x];
+    if (J.copy) {
+        const uint4 * src = (blockIdx.y ? vh : kh) + (size_t) J.blk * ratio * cell16;
+        uint4 * dst = (blockIdx.y ? vc : kc) + (size_t) J.slot * ratio * cell16;
+        for (int i = threadIdx.x; i < ratio * cell16; i += blockDim.x) dst[i] = src[i];
+    }
+    if (blockIdx.x == 0 && blockIdx.y == 0 && threadIdx.x == 0)
+        for (int k = 0; k < L.n; ++k) { if (L.j[k].old >= 0) bslot[L.j[k].old] = -1; bslot[L.j[k].blk] = L.j[k].slot; }
+}
+void kv_fill(const kv_fill_list & L, const void * kh, const void * vh, void * kc, void * vc, int32_t * bslot, int ratio, size_t cell_bytes, cudaStream_t s) {
+    if (L.n <= 0) return;
+    if (cell_bytes % 16) throw std::runtime_error("qsa: kv streaming needs a cell size that is a multiple of 16 bytes");
+    kv_fill_k<<<dim3(L.n, 2), 256, 0, s>>>(L, (const uint4 *) kh, (const uint4 *) vh, (uint4 *) kc, (uint4 *) vc, bslot, ratio, (int) (cell_bytes / 16));
+}
+// grid (T, 2 = K / V): row t -> host row p0 + t and its cache row (when its block is cached)
+__global__ void kv_scatter_k(const uint4 * sk, const uint4 * sv, int p0, const int32_t * bslot, int ratio, int cell16, uint4 * kc, uint4 * vc, uint4 * kh, uint4 * vh) {
+    const int t = blockIdx.x, p = p0 + t;
+    const uint4 * src = (blockIdx.y ? sv : sk) + (size_t) t * cell16;
+    uint4 * h = (blockIdx.y ? vh : kh) + (size_t) p * cell16;
+    const int bs = bslot[p / ratio];
+    uint4 * c = bs >= 0 ? (blockIdx.y ? vc : kc) + ((size_t) bs * ratio + p % ratio) * cell16 : nullptr;
+    for (int i = threadIdx.x; i < cell16; i += blockDim.x) {
+        const uint4 x = src[i];
+        h[i] = x;
+        if (c) c[i] = x;
+    }
+}
+void kv_scatter(const void * sk, const void * sv, int T, int p0, const int32_t * bslot, int ratio, size_t cell_bytes, void * kc, void * vc,
+                void * kh, void * vh, cudaStream_t s) {
+    if (T <= 0) return;
+    if (cell_bytes % 16) throw std::runtime_error("qsa: kv streaming needs a cell size that is a multiple of 16 bytes");
+    const int c16 = (int) (cell_bytes / 16);
+    kv_scatter_k<<<dim3(T, 2), std::min(256, (c16 + 31) / 32 * 32), 0, s>>>((const uint4 *) sk, (const uint4 *) sv, p0, bslot, ratio, c16,
+                                                                           (uint4 *) kc, (uint4 *) vc, (uint4 *) kh, (uint4 *) vh);
+}
+// block per row t (256 threads): resolve each selected cell, count cache hits, per-block selection counts
+__global__ void kv_stats_k(const int32_t * sel, const int32_t * seln, int W, int ratio, const int32_t * bslot, uint32_t * cnt, unsigned long long * hm, int32_t * rsel,
+                           bool miss_rows, unsigned long long * own, unsigned long long epoch) {
+    __shared__ int s_hit;
+    const int t = blockIdx.x, n = seln[t];
+    if (threadIdx.x == 0) s_hit = 0;
+    __syncthreads();
+    int hit = 0;
+    for (int j = threadIdx.x; j < n; j += blockDim.x) {
+        const int c = sel[(size_t) t * W + j], b = c / ratio, r = c - b * ratio;
+        const int bs = bslot[b];
+        hit += bs >= 0;
+        if (rsel) rsel[(size_t) t * W + j] = bs >= 0 ? bs * ratio + r : ~(miss_rows ? t * W + j : c);
+        if (own && bs < 0) atomicMax(&own[c], (epoch << 16) | (unsigned long long) (0xffff - (t * W + j)));   // dedup: lowest (t, j) of the cell owns its miss row
+        if (r == 0) atomicAdd(&cnt[b], 1u);
+    }
+    for (int o = 16; o > 0; o >>= 1) hit += __shfl_xor_sync(0xffffffffu, hit, o);
+    if ((threadIdx.x & 31) == 0) atomicAdd(&s_hit, hit);
+    __syncthreads();
+    if (threadIdx.x == 0) { atomicAdd(&hm[0], (unsigned long long) s_hit); atomicAdd(&hm[1], (unsigned long long) (n - s_hit)); }
+}
+void kv_stats(const int32_t * sel, const int32_t * seln, int T, int W, int ratio, const int32_t * bslot, uint32_t * cnt, unsigned long long * hm,
+              int32_t * rsel, bool miss_rows, cudaStream_t s, unsigned long long * own, unsigned long long epoch) {
+    if (own && (T * W > 0xffff || !miss_rows)) throw std::runtime_error("qsa: miss dedup needs gathered miss rows and T * W <= 65535");
+    if (T > 0) kv_stats_k<<<T, 256, 0, s>>>(sel, seln, W, ratio, bslot, cnt, hm, rsel, miss_rows, own, epoch);
+}
+// grid (W / 8, T), 8 warps: warp per selected cell; a miss copies its K and V rows (16-byte lanes) host -> miss row
+__global__ void kv_gather_miss_k(const int32_t * sel, const int32_t * seln, int32_t * rsel, int W, const uint4 * kh, const uint4 * vh,
+                                 uint4 * mk, uint4 * mv, int cell16, const unsigned long long * own) {
+    const int t = blockIdx.y, j = blockIdx.x * 8 + (threadIdx.x >> 5), lane = threadIdx.x & 31;
+    if (j >= seln[t]) return;
+    const size_t i = (size_t) t * W + j;
+    if (rsel[i] >= 0) return;
+    if (own) {   // dedup (P100E_FN_KV_DEDUP): only the owner copies; every other read of the cell points at its row
+        const size_t o = 0xffff - (size_t) (own[sel[i]] & 0xffff);
+        if (o != i) { if (lane == 0) rsel[i] = ~(int32_t) o; return; }
+    }
+    const size_t src = (size_t) sel[i] * cell16, dst = i * cell16;
+    for (int q = lane; q < cell16; q += 32) { const uint4 a = kh[src + q], b = vh[src + q]; mk[dst + q] = a; mv[dst + q] = b; }
+}
+void kv_gather_miss(const int32_t * sel, const int32_t * seln, int32_t * rsel, int T, int W, const void * kh, const void * vh,
+                    void * mk, void * mv, size_t cell_bytes, cudaStream_t s, const unsigned long long * own) {
+    if (T <= 0) return;
+    kv_gather_miss_k<<<dim3((W + 7) / 8, T), 256, 0, s>>>(sel, seln, rsel, W, (const uint4 *) kh, (const uint4 *) vh, (uint4 *) mk, (uint4 *) mv,
+                                                         (int) (cell_bytes / 16), own);
+}
+// P100E_FN_KV_DEDUP: per device, a [n cells] table of 64-bit (epoch << 16 | 0xffff - owner index) keys
+// (zeroed once; a new epoch per call makes old keys lose every atomicMax, so the table is never cleared)
+unsigned long long * kv_dedup_table(int n_cells, unsigned long long & epoch) {
+    static unsigned long long * buf[16] = {}; static int cap[16] = {}; static unsigned long long ep[16] = {};
+    int dev = 0; QCK(cudaGetDevice(&dev));
+    if (dev < 0 || dev >= 16) throw std::runtime_error("qsa: device id out of range for the dedup table");
+    if (cap[dev] < n_cells) {
+        if (buf[dev]) QCK(cudaFree(buf[dev]));
+        QCK(cudaMalloc(&buf[dev], (size_t) n_cells * 8));
+        QCK(cudaMemset(buf[dev], 0, (size_t) n_cells * 8));
+        cap[dev] = n_cells;
+    }
+    epoch = ++ep[dev];
+    return buf[dev];
 }
 
 size_t kv_row_bytes(int kv_mode, int D) { return kv_mode == 0 ? kvrow<0>::bytes(D) : kv_mode == 1 ? kvrow<1>::bytes(D) : kvrow<2>::bytes(D); }
@@ -329,6 +625,20 @@ __global__ void kv_window_k(const half * kc, const half * vc, float * kf, float 
 void kv_window_f32(const void * kc, const void * vc, float * kf, float * vf, int N, int row, cudaStream_t s) {
     const int64_t n = (int64_t) N * row;
     kv_window_k<<<(unsigned) ((n + 255) / 256), 256, 0, s>>>((const half *) kc, (const half *) vc, kf, vf, n);
+}
+
+__global__ void sel_checksum_k(const int32_t * sel, const int32_t * seln, const int32_t * pos, int W, unsigned long long * acc) {
+    const int t = blockIdx.x, n = seln[t];
+    unsigned long long a = 0;
+    for (int j = threadIdx.x; j < n; j += blockDim.x) {
+        unsigned long long x = ((unsigned long long) (uint32_t) pos[t] << 32) | (uint32_t) sel[(size_t) t * W + j];
+        x ^= x >> 33; x *= 0xff51afd7ed558ccdull; x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ull; x ^= x >> 33;
+        a += x;
+    }
+    atomicAdd(acc, a);
+}
+void sel_checksum(const int32_t * sel, const int32_t * seln, const int32_t * pos, int T, int W, unsigned long long * acc, cudaStream_t s) {
+    if (T > 0) sel_checksum_k<<<T, 256, 0, s>>>(sel, seln, pos, W, acc);
 }
 
 __global__ void block_pos_k(int32_t * pos, int NB, int ratio) {

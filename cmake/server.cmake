@@ -115,10 +115,20 @@ if(P100E_SERVER)
     target_include_directories(p100e-engine-draft-test PRIVATE server)
     target_link_libraries(p100e-engine-draft-test PRIVATE p100e_engine)
 
+    # engine_fn's conversation checkpoints vs a full reread (needs a GPU and the Flash-Next file)
+    add_executable(p100e-engine-fn-ckpt-test tests/engine_fn_ckpt_test.cpp)
+    target_include_directories(p100e-engine-fn-ckpt-test PRIVATE server)
+    target_link_libraries(p100e-engine-fn-ckpt-test PRIVATE p100e_engine)
+
     # engine_tp's prompt cache on chat-shaped prompts vs cache-off runs (tests/engine_cache_test.cpp)
     add_executable(p100e-engine-cache-test tests/engine_cache_test.cpp)
     target_include_directories(p100e-engine-cache-test PRIVATE server)
     target_link_libraries(p100e-engine-cache-test PRIVATE p100e_engine)
+
+    # engine_tp's disk tier: spill + read-back and a restart vs a never-evicted reference, bit for bit (GPU; disk-tier)
+    add_executable(p100e-engine-disk-test tests/engine_disk_test.cpp)
+    target_include_directories(p100e-engine-disk-test PRIVATE server)
+    target_link_libraries(p100e-engine-disk-test PRIVATE p100e_engine)
 
     # p100e-server on a deterministic CPU fake of server/engine.h: slot loop / queue / MTP bookkeeping tests without a
     # GPU (tests/server/fake_engine_test.py). Never deployed.

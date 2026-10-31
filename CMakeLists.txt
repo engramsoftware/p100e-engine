@@ -27,7 +27,10 @@ add_library(p100e_core STATIC
     src/model.cu
     src/tp_model.cu
     src/tp_mtp.cu
+    src/tp_train.cu
+    src/tp_deep.cu
     src/fn_model.cu
+    src/fn_ar.cu
     src/fn_qsa.cu
     src/fn_cpu_pool.cpp
     src/ram_guard.cpp
@@ -79,8 +82,55 @@ target_link_libraries(p100e-fn-run p100e_core)
 add_executable(p100e-ram-guard-test tests/ram_guard_test.cpp src/ram_guard.cpp)
 target_include_directories(p100e-ram-guard-test PRIVATE src)
 
+add_executable(p100e-prompt-pick-test tests/prompt_pick_test.cpp)
+target_include_directories(p100e-prompt-pick-test PRIVATE server)
+
+# the prompt cache's disk tier (server/disk_tier.h): file format, reuse point, LRU cap, writer thread, directory scan;
+# no GPU (engine_tp's GPU side is tested with a real model)
+add_executable(p100e-disk-tier-test tests/disk_tier_test.cpp)
+target_include_directories(p100e-disk-tier-test PRIVATE server)
+find_package(Threads REQUIRED)
+target_link_libraries(p100e-disk-tier-test PRIVATE Threads::Threads)
+
+# the prompt cache's checkpoint policy (server/ckpt_policy.h): eviction order, --p100e-ckpt-tail parsing; no GPU, no model
+add_executable(p100e-ckpt-policy-test tests/ckpt_policy_test.cpp)
+target_include_directories(p100e-ckpt-policy-test PRIVATE server)
+
 add_executable(p100e-fn-cpu-pool-test tests/fn_cpu_pool_test.cu)
 target_link_libraries(p100e-fn-cpu-pool-test p100e_core)
+# CPU-only speed / accuracy bench of the pool: bw | pool | acc (see the file)
+add_executable(p100e-fn-cpu-pool-bench tests/fn_cpu_pool_bench.cpp src/fn_cpu_pool.cpp)
+target_include_directories(p100e-fn-cpu-pool-bench PRIVATE src third_party/ggml)
+target_link_libraries(p100e-fn-cpu-pool-bench Threads::Threads)
+if(MSVC)
+    target_compile_options(p100e-fn-cpu-pool-bench PRIVATE /arch:AVX2)
+else()
+    target_compile_options(p100e-fn-cpu-pool-bench PRIVATE -mavx2 -mfma -mf16c)
+endif()
+# bit identity of the pool vs its reference copy (tests/ref), q8r accuracy, reference vs current speed
+add_executable(p100e-fn-cpu-pool-ident-test tests/fn_cpu_pool_ident_test.cpp src/fn_cpu_pool.cpp tests/ref/fn_cpu_pool_ref_wrap.cpp)
+target_include_directories(p100e-fn-cpu-pool-ident-test PRIVATE src third_party/ggml)
+target_link_libraries(p100e-fn-cpu-pool-ident-test Threads::Threads)
+if(MSVC)
+    target_compile_options(p100e-fn-cpu-pool-ident-test PRIVATE /arch:AVX2)
+else()
+    target_compile_options(p100e-fn-cpu-pool-ident-test PRIVATE -mavx2 -mfma -mf16c)
+endif()
+
+# Inkling 2 Mini (src/ink_model.h): one GPU, layer_limit, per-op dumps for the llama.cpp b12600 gate.
+# Own small library (not p100e_core) so the target builds without the rest of the engine.
+add_library(p100e_ink STATIC src/ink_model.cu src/ink_mtp.cu src/ink_spec.cu src/gguf.cpp src/kernels.cu src/types.cu third_party/ggml/convert.cu)
+target_include_directories(p100e_ink PUBLIC src third_party/ggml)
+target_link_libraries(p100e_ink PUBLIC p100e_fast_matvec CUDA::cudart)
+add_executable(p100e-ink-run tools/p100e_ink_run.cpp)
+target_link_libraries(p100e-ink-run p100e_ink)
+add_executable(p100e-ink-spec tools/p100e_ink_spec.cpp)   # MTP speculative decoding gates (src/ink_spec.h)
+target_link_libraries(p100e-ink-spec p100e_ink)
+# Inkling 2 Mini vision encoder (src/ink_vision.h): own library, p100e-ink-run --image
+add_library(p100e_ink_vision STATIC src/ink_vision.cu src/gguf.cpp)
+target_include_directories(p100e_ink_vision PUBLIC src)
+target_link_libraries(p100e_ink_vision PUBLIC CUDA::cublas CUDA::cudart)
+target_link_libraries(p100e-ink-run p100e_ink_vision)
 
 add_executable(p100e-info tools/p100e_info.cpp)
 target_link_libraries(p100e-info p100e_core)
@@ -94,10 +144,12 @@ include(cmake/fast_attn.cmake)
 include(cmake/fast_ssm.cmake)
 include(cmake/fast_gemm.cmake)
 include(cmake/fast_unpack.cmake)
+include(cmake/train.cmake)
 target_link_libraries(p100e_core PUBLIC p100e_fast_attn p100e_fast_gemm)
 include(cmake/fast_fusion.cmake)
 include(cmake/prefill.cmake)
 include(cmake/server.cmake)
+include(cmake/ink_server.cmake)   # p100e-ink-server (Inkling 2 Mini, llama.cpp b12600 text layer)
 include(cmake/build_stamp.cmake)
 include(cmake/vision.cmake)
 include(cmake/nvit.cmake)

@@ -1,6 +1,6 @@
 # Quickstart
 
-Copy-paste command lines. First time here? Follow [GETTING_STARTED.md](GETTING_STARTED.md) instead. Replace the file names with your own. All examples are for Windows. Lines ending in `^` continue on the next line in `cmd`. In PowerShell, use a backtick instead, or put the command on one line.
+Copy-paste command lines. Replace the file names with your own. All examples are for Windows. Lines ending in `^` continue on the next line in `cmd`. In PowerShell, use a backtick instead, or put the command on one line.
 
 See [FLAGS.md](FLAGS.md) for every option.
 
@@ -14,14 +14,19 @@ build.cmd 60
 
 `60` builds for the Tesla P100 only. To build for a P100 and a GTX 1660, run `build.cmd` with no argument.
 
-To build without the server:
+To build without the server (no llama.cpp fork needed):
 
 ```
 cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=60 -DP100E_SERVER=OFF
 cmake --build build -j 8
 ```
 
-The server uses the llama.cpp fork code included in `third_party/llama.cpp-fork`. To use a different checkout, add `-DP100E_FORK_DIR=C:/path/to/llama.cpp-fork`.
+To point the server build at your fork checkout:
+
+```
+cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=60 -DP100E_FORK_DIR=C:/path/to/llama.cpp-fork
+cmake --build build -j 8
+```
 
 ## 2. Look at a model file
 
@@ -95,10 +100,10 @@ build\p100e-server.exe -m model.gguf --host 127.0.0.1 --port 8080 -c 262144 -np 
 Offer it to other machines on your network:
 
 ```
-build\p100e-server.exe -m model.gguf --host 0.0.0.0 --port 8080 -c 131072 -np 1 -ub 2048 --jinja --alias my-model --api-key-file keys.txt --p100e-no-remote-images --p100e-devices 0,1
+build\p100e-server.exe -m model.gguf --host 0.0.0.0 --port 8080 -c 131072 -np 1 -ub 2048 --jinja --alias my-model --p100e-devices 0,1
 ```
 
-Only do this on a network you trust. The key file holds one key per line. Without a key, anyone who can reach the port can use the server. See [GETTING_STARTED.md](GETTING_STARTED.md#9-share-it-on-your-network-safely).
+Only do this on a network you trust. The server has no login.
 
 With a custom chat template and a smaller KV cache:
 
@@ -153,7 +158,7 @@ Turn tokens into ids (useful for `p100e-run`):
 curl http://127.0.0.1:8080/tokenize -H "Content-Type: application/json" -d "{\"content\":\"The capital of France is\"}"
 ```
 
-Live status (`/metrics` only works if the server was started with `--metrics`):
+Live status:
 
 ```
 curl http://127.0.0.1:8080/slots
@@ -221,7 +226,7 @@ If the server finds a fatal GPU error it exits with code 3 on purpose. Run it un
 
 - `error: unknown p100e flag ...`: the flag name is wrong, or your build is older than the flag. Check [FLAGS.md](FLAGS.md).
 - `model has no MTP (nextn) block`: use `--p100e-mtp 0` or a model that has the block.
-- Load fails with a message that names a part with no share: your `--p100e-split` weights leave a GPU with no KV head, head group or block. Use more even weights.
+- Load fails with a message about dimensions that do not divide: you gave 3 GPUs. Use 1, 2 or 4.
 - Out of memory while loading: lower `-c`, use `--p100e-kv q4_0`, or lower `-ub`.
-- Build fails on the fork check (only with `-DP100E_FORK_CHECK=ON`): the outside fork checkout is not at the expected commit. Use the right commit or turn the check off.
+- Build fails on the fork check: the fork checkout is not at the expected commit. Use the right commit or add `-DP100E_FORK_CHECK=OFF`.
 - CUDA 13 build errors about Pascal: use CUDA Toolkit 12.9.

@@ -32,7 +32,7 @@ void ggml_cuda_op_gated_delta_net_fused_cache(ggml_backend_cuda_context & ctx, g
 
 // Ported from Kmic-68/llama.cpp 77e05601d (MIT): gdn-chunked.cu, the chunked prefill form and an
 // fp64 reference, both opt-in by env (GGML_CUDA_GDN_CHUNKED, GGML_CUDA_GDN_REF; default off here).
-// pf-gdn: beta_pre/beta_sig/gather_dst carry our beta-sigmoid and state-gather fusions
+// beta_pre/beta_sig/gather_dst carry the beta-sigmoid and state-gather fusions
 // (nullptr when not fused); s_idx/s_row are the gather rows, curr_state is then the cache base.
 struct ggml_cuda_gdn_alt_args {
     const float * q; const float * k; const float * v; const float * g; const float * beta;

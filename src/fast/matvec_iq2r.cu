@@ -401,6 +401,9 @@ static void iq2r_grouped(const mv_group * tab, int G, const a16_args & a, int nc
 }
 void launch_iq2sr_grouped(const mv_group * tab, int G, const a16_args & a, cudaStream_t s) { iq2r_grouped<IQ2_S_T>(tab, G, a, 1, s); }
 void launch_iq2sr_grouped_nc(const mv_group * tab, int G, const a16_args & a, int nc, cudaStream_t s) { iq2r_grouped<IQ2_S_T>(tab, G, a, nc, s); }
+// the 3-bit Flash-Next file's IQ2_XXS / IQ2_XS expert gate / up (the same body as iq2sr's grouped kernel)
+void launch_iq2xxsr_grouped_nc(const mv_group * tab, int G, const a16_args & a, int nc, cudaStream_t s) { iq2r_grouped<IQ2_XXS_T>(tab, G, a, nc, s); }
+void launch_iq2xsr_grouped_nc (const mv_group * tab, int G, const a16_args & a, int nc, cudaStream_t s) { iq2r_grouped<IQ2_XS_T >(tab, G, a, nc, s); }
 
 void launch_iq2xxsr(const char * vx, const a16_args & a, int ncols, cudaStream_t s) { iq2r_launch<IQ2_XXS_T>(vx, a, ncols, s); }
 void launch_iq2xsr (const char * vx, const a16_args & a, int ncols, cudaStream_t s) { iq2r_launch<IQ2_XS_T >(vx, a, ncols, s); }

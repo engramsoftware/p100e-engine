@@ -15,6 +15,15 @@ text is in `third_party/ggml/LICENSE` and `third_party/llama.cpp-fork/LICENSE`. 
 bundled inside the fork keep their own notices in `third_party/llama.cpp-fork/vendor/` and
 `third_party/llama.cpp-fork/licenses/`.
 
+## llama.cpp b12600 (MIT)
+
+Copyright (c) 2023-2026 The ggml authors
+
+Used in: `third_party/llama.cpp-b12600/`, a copy of the parts of upstream llama.cpp release `b12600` that
+`p100e-ink-server` builds from (tokenizer, chat templates, the Inkling parser, sampling, the server's HTTP code and
+`mtmd`), unchanged except one comment in `tools/server/server-common.cpp`. Tests, benchmarks, example media and model files are left out. The licence text is in
+`third_party/llama.cpp-b12600/LICENSE`; bundled projects keep their notices in its `vendor/` and `licenses/` folders.
+
 ## Kmic-68/llama.cpp (MIT)
 
 Copyright (c) 2023-2026 The ggml authors

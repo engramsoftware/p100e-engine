@@ -1,8 +1,8 @@
 // Ported from Kmic-68/llama.cpp fc1c9056f, 01f08ae73, 6339691f2, e7d85e3b5, 4f261d20b, cceb8641e (MIT)
-// (file state of Kmic-68 p100-optimizations e7d85e3b5..ae35056eb). Port notes (pf-gemm branch):
+// (file state of Kmic-68 p100-optimizations e7d85e3b5..ae35056eb). Port notes:
 //   - OFF by default here: GGML_CUDA_GEMM_FOLD defaults to 0 (Kmic: 2). Sub-switches keep Kmic's names and defaults.
 //   - The chunked tensor-parallel exchange (1f92a1b48) and its direct-write mode (9ec5af647) are NOT ported here
-//     (integrate phase): no XCHG_* switches, no exchange branch in ggml_cuda_gemm_fold_try. The weight prefetch
+//     (a later port): no XCHG_* switches, no exchange branch in ggml_cuda_gemm_fold_try. The weight prefetch
 //     (4f261d20b) is ported but only the exchange calls ggml_cuda_gemm_fold_prefetch, so it is inert until then.
 //   - Weights repacked in place by q4r-sm60.cu (Q4_0, Q6_K, Q4_K with GGML_KQR_Q4K, Q3_K with GGML_Q3R) are
 //     dequantized with ggml_cuda_q4r_to_f16, everything else with ggml_get_to_fp16_cuda (gemm_fold_dequant). A paired
@@ -458,7 +458,7 @@ static int ggml_cuda_gemm_fold_env(const char * name, int def) {
 }
 
 // gemm_fold_kernel_u2 through its register-bank-fixed SASS (gemm-fold-u2-sass.h, built from this file's
-// kernel by p100-handoff/tools/sass-gemm/u2cubin.py): ptxas leaves ~40% of the HFMA2s with two
+// kernel by the sass-gemm u2cubin.py): ptxas leaves ~40% of the HFMA2s with two
 // operands in one register bank; renaming registers removes most of those stalls without changing any
 // instruction. Loaded once per device; if it fails to load (or GGML_CUDA_GEMM_FOLD_SASS=0), the
 // compiled kernel runs instead.
@@ -502,7 +502,7 @@ static void gemm_fold_launch_u2(const bool pair, const dim3 grid, cudaStream_t s
 
 static int ggml_cuda_gemm_fold_mode() {
     // 0: off (cuBLAS), 1: on, fp32 outputs, 2: on, outputs rounded to f16 (keeps the f16 peer exchange)
-    // pf-gemm: default 0 (off) so a build without the env behaves exactly like p100-prefill; Kmic's default is 2
+    // pf-gemm: default 0 (off) so a build without the env behaves exactly like the fork without this port; Kmic's default is 2
     static const int v = ggml_cuda_gemm_fold_env("GGML_CUDA_GEMM_FOLD", 0);
     return v;
 }
@@ -544,7 +544,7 @@ static bool ggml_cuda_gemm_fold_eligible(ggml_backend_cuda_context & ctx, const 
 }
 
 bool ggml_cuda_gemm_fold_out_not_f16(const int cc, const ggml_tensor * src0, const ggml_tensor * src1, const ggml_tensor * dst) {
-    // integrate (REVIEW-ALL B3): see gemm-fold.cuh; with GGML_CUDA_GEMM_FOLD unset the eligibility check is false
+    // see gemm-fold.cuh; with GGML_CUDA_GEMM_FOLD unset the eligibility check is false
     if (!ggml_cuda_gemm_fold_eligible_cc(cc, src0, src1, dst)) {
         return false;
     }
@@ -667,7 +667,7 @@ static void gemm_fold_learn(ggml_backend_cuda_context & ctx, const ggml_tensor *
 
 // an exchanged matmul: it ends the list being learned and starts its own (unless already known)
 // pf-gemm: called only by the chunked exchange branch of ggml_cuda_gemm_fold_try (1f92a1b48), which is not ported
-// here; the integrate phase restores that call (and the call of ggml_cuda_gemm_fold_prefetch in the exchange).
+// here; a later port restores that call (and the call of ggml_cuda_gemm_fold_prefetch in the exchange).
 [[maybe_unused]] static void gemm_fold_trigger(ggml_backend_cuda_context & ctx, const void * w) {
     auto & st = gemm_fold_pf[ctx.device];
     st.trigger  = w;
@@ -812,7 +812,7 @@ bool ggml_cuda_gemm_fold_try(ggml_backend_cuda_context & ctx, const ggml_tensor 
     const bool    o16 = mode == 2;
 
     // pf-gemm: Kmic's exchange source (token chunks with an event each, 1f92a1b48, and the direct P2P epilogue,
-    // 9ec5af647) is not ported here; the integrate phase adds it back below the pairing block.
+    // 9ec5af647) is not ported here; a later port adds it back below the pairing block.
     // GGML_CUDA_GEMM_FOLD_U2=0 falls back to gemm_fold_kernel (bit-identical, slower)
     static const bool u2_env = ggml_cuda_gemm_fold_env("GGML_CUDA_GEMM_FOLD_U2", 1) != 0;
     const bool u2 = u2_env && o16 && K % 64 == 0 && ggml_cuda_gemm_fold_k2() == 128;

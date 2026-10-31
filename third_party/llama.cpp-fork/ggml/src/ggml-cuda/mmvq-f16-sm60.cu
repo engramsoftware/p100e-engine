@@ -360,7 +360,7 @@ mul_mat_vec_q4_1_a16(
 // funnel shift: the qs start at byte 18*kb + 2 + 8*kh, 4-byte aligned for odd kb and 2 off for even
 // kb.  That needs a row stride that is a multiple of 4 bytes, i.e. ne00 % 64 == 0.
 //
-// Standalone microbenchmark (p100/q4dec/q4dec-bench.cu, 4 rows/block, 4 warps, P100) against a
+// Standalone microbenchmark (4 rows/block, 4 warps, P100) against a
 // replica of the shipped MMVQ Q4_0 kernel, us per call:
 //     shape (rows x K)   MMVQ q8_1   this    pure read of the same bytes
 //     4096  x 4096         29.93    25.74    20.59

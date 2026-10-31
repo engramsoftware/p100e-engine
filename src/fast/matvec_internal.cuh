@@ -79,6 +79,24 @@ void launch_iq2sr_grouped(const mv_group * tab /*device, G entries*/, int G, con
 void launch_iq2sr_grouped_nc(const mv_group * tab, int G, const a16_args & a, int nc, cudaStream_t s);
 void launch_q4kr_grouped_nc (const mv_group * tab, int G, const a16_args & a, int nc, cudaStream_t s);
 void launch_q4r_grouped_nc  (const mv_group * tab, int G, const a16_args & a, int nc, cudaStream_t s);
+// Q8_0 q8r layout (LAYOUT_Q8R, matvec_q8r_grouped.cu): nc 1..8, every column bitwise the nc = 1 launch; nrows any,
+// n_in % 256 == 0 (the q8r condition), 16-byte aligned rows; device or mapped host weights
+void launch_q8r_grouped_nc  (const mv_group * tab, int G, const a16_args & a, int nc, cudaStream_t s);
+// Q5_K q5kr layout (LAYOUT_Q5KR, not q5x; matvec_q5kr_grouped.cu): nc 1..8, every column bitwise the nc = 1 launch;
+// nrows any, the q5kr row (176 B per 256 values, rb % 8 == 0); device or mapped host weights
+void launch_q5kr_grouped_nc (const mv_group * tab, int G, const a16_args & a, int nc, cudaStream_t s);
+// Q6_K q6r2 / q6r3 layouts (matvec_q6r_grouped.cu): nc 1..8, every column bitwise the nc = 1 launch and the dense GEMV;
+// q6r_grouped_ok = the shapes / bytes they read (q6r2 4-byte, q6r3 8-byte aligned rows; not q6x); abort otherwise
+bool q6r_grouped_ok(int layout, int n_in, int row_bytes);
+void launch_q6r2_grouped_nc (const mv_group * tab, int G, const a16_args & a, int nc, cudaStream_t s);
+void launch_q6r3_grouped_nc (const mv_group * tab, int G, const a16_args & a, int nc, cudaStream_t s);
+// IQ2_XXS / IQ2_XS (iq2xxsr / iq2xsr, nc 1..4), IQ3_XXS / IQ3_S
+// (iq3xxsr / iq3sr, nc 1..4), IQ4_NL raw blocks (nc 1). Same per-column bits as the single launches.
+void launch_iq2xxsr_grouped_nc(const mv_group * tab, int G, const a16_args & a, int nc, cudaStream_t s);
+void launch_iq2xsr_grouped_nc (const mv_group * tab, int G, const a16_args & a, int nc, cudaStream_t s);
+void launch_iq3r_grouped_nc(bool s_variant, const mv_group * tab, int G, const a16_args & a, int nc, cudaStream_t s);
+void launch_iq4nl(const char * vx, const a16_args & a, int ncols /*1..4*/, cudaStream_t s);   // IQ4_NL raw blocks (matvec_iq4nl.cu)
+void launch_iq4nl_grouped(const mv_group * tab, int G, const a16_args & a, cudaStream_t s);
 void launch_iq1m(const char * vx, const a16_args & a, int ncols /*1..4*/, cudaStream_t s);   // IQ1_M raw blocks
 void launch_iq3r(bool s_variant /*IQ3_S*/, const char * vx, const a16_args & a, int ncols, cudaStream_t s);   // IQ3_XXS / IQ3_S (matvec_iq3r.cu)
 void launch_q2kr(const char * vx, const a16_args & a, int ncols, cudaStream_t s);   // Q2_K (matvec_q2kr.cu)
@@ -105,6 +123,8 @@ bool launch_wr(int layout, const char * vx, const a16_args & a, int variant, cud
 // K-split kernel for T = 1..4 columns on the layouts that have no legacy kernel (Q6R3, Q5KR); also used by the
 // default T = 1 choice for tiny n_out.
 bool launch_ks_cols(int layout, const char * vx, const a16_args & a, int ncols, cudaStream_t s);
+bool launch_q8_hcs(const char * w, const float * x, const mv_dst & d, int T, int64_t n_in, int64_t n_out, size_t row_bytes,
+                   int geo, cudaStream_t s);   // hc-down shape, x staged per K phase (matvec_wrm.cu)
 bool launch_q8_t1(const char * w, const float * x, float * y, int64_t n_in, int64_t n_out, size_t row_bytes, int variant,
                   cudaStream_t s);
 // Q8R, T = 2..4 columns, n_out <= 2048 (the MTP verify's ssm_alpha/beta and attn_k/v shards): q8_wr's warp-rows
@@ -131,6 +151,8 @@ bool launch_wrc(int layout, const char * vx, const a16_args & a, int ncols, cuda
 // the same contract as launch_wrc (column j bit-identical to the T = 1 warp-rows kernels), with every weight decoded
 // once for all columns (matvec_wrm.cu); geometry from mv_tune.wrm_geo (0 = default by shape); false = not handled
 bool launch_wrm(int layout, const char * vx, const a16_args & a, int ncols, cudaStream_t s);
+bool wrm_run_gu_q6x(const char * vx, const half2 * aq, const half2 * ads, void * qbuf_out,
+                    int ngroups, int FFl, int row_bytes, int T, cudaStream_t s);
 const char * wrm_geo_name(int g);
 // Q8R, T = 2..4 columns, any n_out: warp rows with U groups of loads in flight per lane (matvec_wrm.cu), the same
 // per-row sums as q8r_gemv / q8_wr / q8_wrt; geometry from mv_tune.q8_geo (0 = default); false = not handled
@@ -152,13 +174,37 @@ struct mv_tune_t {
     // multi-column warp rows (T >= 2): wrm = 1 the shared-dequant kernel (matvec_wrm.cu), 0 = wrcp (P100E_MV_WRM);
     // wrm_geo = geometry id (0 = default by shape, P100E_MV_WRM_GEO); wrm_kpg = groups per K phase (0 = auto)
     int  wrm = 1, wrm_geo = 0, wrm_kpg = 0;
-    // K-phased wrm (n_in 8704 at 3-4 columns): tile rounds per pass over the phases, 0 = auto (<= 4), 1 = old restaging (P100E_MV_WRM_PH)
+    // K-phased wrm (n_in 8704 at 3-4 columns): tile rounds per pass over the phases, 0 = auto (<= 4), 1 = restage every round (P100E_MV_WRM_PH)
     int  wrm_ph = 0;
     // columns per wrm launch for T > 4 (the batched multi-session decode step, up to 8 rows): 8 = one weight pass
-    // (P100E_MV_WRM_NC), 4 = the old two launches; wrm_wide_geo = geometry for 5..8 columns (0 = geo 1, P100E_MV_WRM_WGEO)
+    // (P100E_MV_WRM_NC), 4 = two separate launches; wrm_wide_geo = geometry for 5..8 columns (0 = geo 1, P100E_MV_WRM_WGEO)
     int  wrm_nc = 8, wrm_wide_geo = 0;
+    // wide (5..8 columns) mv_wrm body: 1 = streamed activations (27B line), 0 = the non-streamed body (P100E_MV_WRM_WSTREAM)
+    int  wrm_wstream = 1;
+    // Q8R q8_wrm default geometry at T = 2..4 above 64 rows: 43 (27B line), 47 before the main merge (P100E_MV_Q8_GEO_DEF)
+    int  q8_geo_def = 43;
+    // Q4_0 (q4r) on the warp-rows family (P100E_MV_Q4R_WRM, matvec_dec_q4r.cuh): 1 = T = 1 on the fused wrp / wrq kernels
+    // and T >= 2 on mv_wrm, 2 = every T on mv_wrm, 0 = the legacy q4r kernel (matvec_q4r.cu). 1 and 2 give the same
+    // bits; n_in % 256 != 0 always stays legacy. The MoE grouped launches (launch_q4r_grouped*) are not affected
+    int  q4r_wrm = 1;
     // Q8R at T = 2..4: q8_geo = 0 the default q8_wrm geometry, > 0 a geometry id, -1 = q8_wrt (P100E_MV_Q8_GEO)
     int  q8_geo = 0;
+    // Q8R at T = 1 (P100E_MV_Q8_T1): 0 = the q8_wr / q8_ks variants (default_t1_variant), 1 = q8_wrm at T = 1 for the
+    // wide-row narrow-output shape (n_in >= 8192, n_out <= 512: the Flash-Next hc down 10240 -> 320), 2 = q8_wrm for
+    // every Q8R T = 1 call. q8_wrm's per-row order is q8_wr's, so every value gives the same bits.
+    int  q8_t1 = 0;
+    // hc-down shape (Q8R, n_in >= 8192, n_out <= 512: Flash-Next hc down 10240 -> 320) geometry (P100E_MV_Q8_HC=1):
+    // T = 1 on q8_wr variant q8_hc_t1 (211..218 only: one per-row order), T = 2..4 on q8_wrm geometry
+    // q8_hc_geo. Every q8_wr / q8_wrm geometry sums a row the same way, so these only change speed, never bits.
+    int  q8_hc = 0, q8_hc_t1 = 218, q8_hc_geo = 0;
+    // hc-down shape at T = 1..4 on q8_hcs (x staged in shared memory per K phase, same bits): geometry id, 0 = off
+    // (P100E_MV_Q8_HCS)
+    int  q8_hcs = 0;
+    int  q8_hcs_t1 = 0;   // P100E_MV_Q8_HCS_T1=1: q8_hcs at T = 1 too (default: T = 1 stays on q8_wr / P100E_MV_Q8_HC)
+    int  q8_hcs_tmin = 2; // P100E_MV_Q8_HCS_TMIN: smallest T on q8_hcs (P100: only T = 4 gains, so 4 there)
+    // Q8R at T = 2..4: the staged q8_wrs geometry id (51..54, matvec_wrm.cu) taken wherever the T columns fit in shared
+    // memory (ssm_out 3072 -> 5120), before q8_geo's q8_wrm geometry; 0 = off (P100E_MV_Q8_WRS). Same bits either way
+    int  q8_wrs = 51;
     // Q8R at T = 1 on shards of more than 2048 rows and n_in <= 5120 (ssm_out 3072 -> 5120, a Q8_0 model's 5120-wide weights):
     // the T = 1 variant id, 215 (q8wr nw4 rw2 staged) by default, 0 = the legacy q8r_gemv (P100E_MV_Q8_BIG); every q8wr
     // id (211..218) gives the legacy kernel's bits
@@ -170,6 +216,8 @@ struct mv_tune_t {
     // 1 = lane fold, 2 = scale fold (default). 1 / 2 change the numerics vs 0 and run EVERY q6r3 GEMV, T = 1 included, on mv_wrm, so the
     // rows stay T-invariant
     int  q6h = 2;
+    // q6x (P100E_Q6_REPACK, matvec_dec_q6x.cuh): the q6r3 weights hold the q6x bit order; q6h 2 decodes them with dec_q6x
+    int  q6x = 0;
 };
 extern mv_tune_t mv_tune;
 // the T = 1 variant matvec() picks by default for a weight with f32 activations (0 = legacy kernel)

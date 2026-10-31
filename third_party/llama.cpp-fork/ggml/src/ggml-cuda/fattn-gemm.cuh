@@ -15,7 +15,7 @@ void ggml_cuda_flash_attn_ext_gemm(ggml_backend_cuda_context & ctx, ggml_tensor 
 bool ggml_cuda_flash_attn_ext_gemm_route(int device, const ggml_tensor * dst);
 
 // GGML_PF_TEST_ANY_ARCH=1 (test only, default off): lets the Pascal-gated prefill-attention paths run on a
-// newer GPU so they can be checked against the CPU on the desktop GTX 1660: the FlashAttention dispatcher
+// newer GPU so they can be checked against the CPU on a GTX 1660: the FlashAttention dispatcher
 // picks kernels as it would for cc 6.0, and the GEMM / fold path ignores its pre-Volta gate. The embedded
 // sm_60 SASS is still only used on a real cc 6.x device. Never set it on a serving machine.
 // ggml_cuda_pf_test_any_arch() lives in pf-test.cuh (shared with pf-xchg and pf-gemm).

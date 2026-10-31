@@ -17,7 +17,7 @@ bool ggml_cuda_gemm_fold_try(ggml_backend_cuda_context & ctx, const ggml_tensor 
 bool ggml_cuda_gemm_fold_wants_f32(ggml_backend_cuda_context & ctx, const ggml_tensor * src0, const ggml_tensor * src1,
                                    const ggml_tensor * dst);
 
-// Integrate (REVIEW-ALL B3), for the pf-xchg f16 wire: true when the fold makes a MUL_MAT that would otherwise be a
+// For the pf-xchg f16 wire: true when the fold makes a MUL_MAT that would otherwise be a
 // cuBLAS COMPUTE_16F product (f16-exact f32 result) write values that are not f16-exact: GGML_CUDA_GEMM_FOLD=1
 // (fp32 outputs) on a fold-eligible matmul, or a fold-eligible matmul below GGML_CUDA_GEMM_FOLD_MINROWS rows (runs in
 // COMPUTE_32F cuBLAS, see ggml_cuda_gemm_fold_wants_f32). False with the fold off, and for mode 2 at or above
@@ -44,7 +44,7 @@ bool ggml_cuda_gemm_fold_take_partner_done();
 // copies. Dequantizes, on the compute stream, the fold weights that followed this exchange last time
 // (learned per device); the next fold matmul uses them if the weight pointer matches. Same dequant,
 // only earlier: it fills the exchange wait. GGML_CUDA_FOLD_PREFETCH=0: off.
-// pf-gemm: no caller yet (the chunked exchange, 1f92a1b48, is ported in the integrate phase).
+// pf-gemm: no caller yet (the chunked exchange, 1f92a1b48, comes with a later port).
 void ggml_cuda_gemm_fold_prefetch(ggml_backend_cuda_context & ctx);
 
 // SwiGLU fusion: for a split SwiGLU whose only consumer is the next node, a MUL_MAT that will take the

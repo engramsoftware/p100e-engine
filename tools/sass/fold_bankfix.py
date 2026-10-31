@@ -1,6 +1,8 @@
 #!/usr/bin/env python3
 """Build the register-bank-fixed sm_60 SASS of p100e's prefill fold GEMM kernel (fold_seg_kernel<8, false>,
-src/fast/gemm.cu) into src/fast/gemm_sass_fold8.h (the fork's GGML_CUDA_GEMM_FOLD_SASS).
+src/fast/gemm.cu) into src/fast/gemm_sass_fold8.h (the fork's GGML_CUDA_GEMM_FOLD_SASS), and the same for
+the f16-output instantiation fold_seg_kernel<8, true> into src/fast/gemm_sass_fold8o16.h (the out16 launches:
+attn_output / ssm_out / ffn_down).
 
 Pascal reads registers from 4 banks (index mod 4); an FMA-type instruction whose source operands sit in one bank
 (and do not come from the operand reuse cache) stalls a cycle. ptxas leaves ~37 % of the fold kernel's HFMA2s with
@@ -19,23 +21,27 @@ seg_tab and on the kernel constants, and the parameter sizes read from the cubin
 (gemm_sass_fold8_param_size, checked against the launch arguments in gemm.cu). gemm.cu includes it after the kernel,
 where seg_tab and the constants are visible.
 
-usage: fold_bankfix.py [--check]     (needs nvcc / nvdisasm on PATH and the MSVC environment for nvcc)
-  --check: exit 1 if the header was built from a different kernel text or by an older version of this tool (rerun
+usage: fold_bankfix.py [--check] [--kernel fold8|fold8o16] [--dry]
+        (needs nvcc / nvdisasm on PATH, and on Windows the MSVC environment for nvcc)
+  --check: exit 1 if a header was built from a different kernel text or by an older version of this tool (rerun
            after any change to the kernel). Pure Python (no nvcc); the CMake build runs it before compiling gemm.cu.
+  --kernel: build (or check) only that header (default: both).
 """
 import hashlib, os, re, struct, subprocess, sys, tempfile
 from collections import defaultdict
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
 SRC = os.path.join(ROOT, 'src', 'fast', 'gemm.cu')
-OUT = os.path.join(ROOT, 'src', 'fast', 'gemm_sass_fold8.h')
+# (array prefix, OUT16 template argument, header)
+KERNELS = (('gemm_sass_fold8', False, os.path.join(ROOT, 'src', 'fast', 'gemm_sass_fold8.h')),
+           ('gemm_sass_fold8o16', True, os.path.join(ROOT, 'src', 'fast', 'gemm_sass_fold8o16.h')))
 FORMAT = 2   # header format: 2 = with the layout / parameter static_asserts (bump when the header contents change)
 NVCC_FLAGS = ['-cubin', '-O3', '-DNDEBUG', '-std=c++17', '--expt-relaxed-constexpr', '-arch=sm_60',
               '-allow-unsupported-compiler', '-Wno-deprecated-gpu-targets', '-Xcudafe', '--diag_suppress=177',
               '-Xcudafe', '--diag_suppress=550']
 
 
-def kernel_source():
+def kernel_source(out16=False):
     s = open(SRC, encoding='utf-8').read()
     consts = re.search(r'constexpr int BM = 128;.*?constexpr int XEXP = 3;[^\n]*\n', s, re.S).group(0)
     foldh = re.search(r'__device__ __forceinline__ float fold_h\(const half2 p\) \{.*?\n\}\n', s, re.S).group(0)
@@ -43,7 +49,7 @@ def kernel_source():
     b = s.index('} // namespace', a)
     ktxt = consts + foldh + s[a:b]
     return ktxt, ('#include <cuda_fp16.h>\n#include <cstdint>\n' + ktxt +
-                  '\nvoid * fold8_inst() { return (void *) &fold_seg_kernel<8, false>; }\n')
+                  f'\nvoid * fold8_inst() {{ return (void *) &fold_seg_kernel<8, {"true" if out16 else "false"}>; }}\n')
 
 
 # an instruction line of the kernel's .text listing: "/*addr*/ [{] text ;" (encoding on the same line) or, for the second
@@ -320,21 +326,37 @@ def kparams(blob, kname):
 
 
 def main():
-    ktxt, cu = kernel_source()
-    h = hashlib.sha1(ktxt.encode()).hexdigest()[:16]
-    global WIDE
+    only = sys.argv[sys.argv.index('--kernel') + 1] if '--kernel' in sys.argv else None
+    kernels = [k for k in KERNELS if only is None or k[0] == 'gemm_sass_' + only]
+    if not kernels:
+        raise SystemExit(f'--kernel {only}: not one of ' + ', '.join(k[0][len('gemm_sass_'):] for k in KERNELS))
     if '--check' in sys.argv:
-        m = re.search(r'gemm_sass_fold8_src_hash\[\] = "(\w+)"', open(OUT).read()) if os.path.exists(OUT) else None
-        f = re.search(r'gemm_sass_fold8_format = (\d+);', open(OUT).read()) if m else None
-        if not m or m.group(1) != h:
-            print(f'{OUT} is stale (kernel hash {h}): rerun {__file__}')
-            sys.exit(1)
-        if not f or int(f.group(1)) != FORMAT:
-            print(f'{OUT} was written by an older fold_bankfix.py (format {f.group(1) if f else 1}, now {FORMAT}): '
-                  f'rerun {__file__}')
-            sys.exit(1)
-        print('gemm_sass_fold8.h matches the fold kernel')
-        return
+        bad = 0
+        for pre, out16, OUT in kernels:
+            ktxt, _ = kernel_source(out16)
+            h = hashlib.sha1(ktxt.encode()).hexdigest()[:16]
+            txt = open(OUT).read() if os.path.exists(OUT) else ''
+            m = re.search(pre + r'_src_hash\[\] = "(\w+)"', txt)
+            f = re.search(pre + r'_format = (\d+);', txt) if m else None
+            if not m or m.group(1) != h:
+                print(f'{OUT} is stale (kernel hash {h}): rerun {__file__}')
+                bad = 1
+            elif not f or int(f.group(1)) != FORMAT:
+                print(f'{OUT} was written by an older fold_bankfix.py (format {f.group(1) if f else 1}, now {FORMAT}): '
+                      f'rerun {__file__}')
+                bad = 1
+            else:
+                print(f'{os.path.basename(OUT)} matches the fold kernel')
+        sys.exit(bad)
+    for pre, out16, OUT in kernels:
+        build_header(pre, out16, OUT)
+
+
+def build_header(pre, out16, OUT):
+    global WIDE
+    ktxt, cu = kernel_source(out16)
+    h = hashlib.sha1(ktxt.encode()).hexdigest()[:16]
+    kdesc = f'fold_seg_kernel<8, {"true" if out16 else "false"}>'
     nvcc, nvdis = 'nvcc', 'nvdisasm'
     tmp = tempfile.mkdtemp(prefix='foldsass-')
     src = os.path.join(tmp, 'fold8.cu')
@@ -359,8 +381,8 @@ def main():
     if '--dry' in sys.argv:
         print('--dry: header not written')
         return
-    with open(OUT, 'w') as f:
-        f.write('// Generated by tools/sass/fold_bankfix.py -- do not edit. fold_seg_kernel<8, false> (src/fast/gemm.cu)\n')
+    with open(OUT, 'w', newline='\n') as f:
+        f.write(f'// Generated by tools/sass/fold_bankfix.py -- do not edit. {kdesc} (src/fast/gemm.cu)\n')
         f.write('// compiled alone for sm_60 and register-renamed against operand bank conflicts (a permutation of register\n')
         f.write('// names, bit-identical results). Variant 0: accumulators + free registers; variant 1: BANKFIX_WIDE;\n')
         f.write('// variant 2: the unpatched compile (debugging: the loader / launch path without the renaming).\n')
@@ -369,13 +391,13 @@ def main():
         f.write('// Included by src/fast/gemm.cu after the kernel (inside namespace p100e::fast, where seg_tab and the kernel\n')
         f.write('// constants are visible): the asserts below pin what the launcher hands this binary.\n')
         f.write('#pragma once\n')
-        f.write(f'static const char gemm_sass_fold8_src_hash[] = "{h}";\n')
-        f.write(f'static constexpr int gemm_sass_fold8_format = {FORMAT};\n')
-        f.write(f'static const char gemm_sass_fold8_name[] = "{kname}";\n')
+        f.write(f'static const char {pre}_src_hash[] = "{h}";\n')
+        f.write(f'static constexpr int {pre}_format = {FORMAT};\n')
+        f.write(f'static const char {pre}_name[] = "{kname}";\n')
         f.write('// the cubin\'s kernel parameters (EIATTR_KPARAM_INFO) by ordinal; fold_gemm static_asserts its argument list\n')
         f.write('// against these sizes\n')
-        f.write(f'static constexpr int gemm_sass_fold8_nparam = {len(params)};\n')
-        f.write(f'static constexpr unsigned gemm_sass_fold8_param_size[{len(params)}] = '
+        f.write(f'static constexpr int {pre}_nparam = {len(params)};\n')
+        f.write(f'static constexpr unsigned {pre}_param_size[{len(params)}] = '
                 f'{{{", ".join(str(sz) for _, sz in params)}}};\n')
         f.write(f'static_assert(sizeof(seg_tab) == {tsize} && alignof(seg_tab) == {talign}, '
                 f'"seg_tab changed: rerun tools/sass/fold_bankfix.py");\n')
@@ -384,15 +406,15 @@ def main():
         f.write('static_assert(' + ' && '.join(f'{n} == {v}' for n, v in kconsts(ktxt)) +
                 ', "fold kernel constants changed: rerun tools/sass/fold_bankfix.py");\n')
         for i, (data, _) in enumerate(variants):
-            f.write(f'static const unsigned char gemm_sass_fold8_v{i}[{len(data)}] = {{\n')
+            f.write(f'static const unsigned char {pre}_v{i}[{len(data)}] = {{\n')
             for j in range(0, len(data), 24):
                 f.write('    ' + ', '.join(f'0x{b:02x}' for b in data[j:j + 24]) + ',\n')
             f.write('};\n')
-        f.write(f'static const unsigned char gemm_sass_fold8_v2[{len(orig)}] = {{\n')
+        f.write(f'static const unsigned char {pre}_v2[{len(orig)}] = {{\n')
         for j in range(0, len(orig), 24):
             f.write('    ' + ', '.join(f'0x{b:02x}' for b in orig[j:j + 24]) + ',\n')
         f.write('};\n')
-        f.write('static const unsigned char * const gemm_sass_fold8[3] = {gemm_sass_fold8_v0, gemm_sass_fold8_v1, gemm_sass_fold8_v2};\n')
+        f.write(f'static const unsigned char * const {pre}[3] = {{{pre}_v0, {pre}_v1, {pre}_v2}};\n')
     print(f'wrote {OUT} (2 variants, source hash {h})')
 
 

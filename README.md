@@ -1,37 +1,50 @@
 # p100e
 
-p100e is an inference engine for Qwen 3.8 models (the `qwen35` hybrid architecture, tested with the 27B model) on NVIDIA Tesla P100 GPUs. It is written in CUDA from scratch. It does not use ggml at run time.
+**p100e** is a custom CUDA inference engine built for **NVIDIA Tesla P100 (`sm_60`) GPUs** (also builds for `sm_75` / `sm_86`). It runs modern hybrid and Mixture-of-Experts models—including **Qwen4-35B-A3B**, **Qwen3.8-27B**, **Qwen3.8-Flash-Next**, and **Inkling 2 Mini**—with hand-written CUDA kernels, CUDA graphs, MTP speculative decoding, concurrent multi-chat, and native two-GPU image input (`nvit`), without using ggml at runtime.
 
-It was built because the P100 (Pascal, `sm_60`) is old, cheap and still has fast HBM2 memory, but common inference stacks no longer tune for it. p100e uses custom kernels, CUDA graphs and tensor parallelism to get a lot more speed out of two or four of these cards.
+Why? Tesla P100 cards are inexpensive and still offer fast HBM2 bandwidth, but modern inference stacks no longer optimize for Pascal (`sm_60`). p100e is a drop-in OpenAI/Anthropic-compatible HTTP server (`p100e-server`) designed to get high throughput out of 1 to 4 P100s.
 
-It ships two programs you will use:
+### Supported Models
+
+| model | architecture | how it runs |
+|---|---|---|
+| **Qwen4-35B-A3B** | `qwen4exp` (MoE + hybrid DeltaNet/QSA + vision) | `p100e-server` auto-selects the MoE engine (`--p100e-engine fn`) and fast defaults; cold experts offload to CPU RAM; supports multi-chat (`-np 4`) and native `nvit` vision |
+| **Qwen3.8-27B** (and other `qwen35` models) | `qwen35` (hybrid dense + vision) | `p100e-server` / `p100e-run`, tensor parallel over 1 to 4 GPUs |
+| **Qwen3.8-Flash-Next** | `qwen4exp` | Same MoE engine as Qwen4 |
+| **Inkling 2 Mini** | `inkling2` | Optional `p100e-ink-server` target (text + images; see [server/README.md](server/README.md#inkling-2-mini-server)) |
+
+### Programs Included
 
 | program | what it is |
 |---|---|
-| `p100e-server` | An HTTP server that speaks the llama-server API (OpenAI chat, OpenAI responses, Anthropic messages, tools, reasoning, image input). It runs on the p100e engine. |
-| `p100e-run` | A command-line tool to load a model, run a prompt, benchmark, test MTP drafting, and run quality checks. |
+| `p100e-server` | Drop-in llama-server-compatible HTTP server (OpenAI chat/responses, Anthropic messages, tool calls, reasoning, image input). Run `p100e-server --p100e-help` for engine flags. |
+| `p100e-run` | CLI tool to run prompts, benchmark, test MTP drafting, and verify output quality. |
+| `p100e-ink-server` | Optional HTTP server for Inkling 2 Mini (`-DP100E_INK_SERVER=ON -DP100E_SERVER=OFF`). |
 
-There are also small helpers: `p100e-info` (read a GGUF file) and `p100e-dequant` (test the weight decoders).
+Helpers: `p100e-info` (inspect GGUF headers) and `p100e-dequant` (test weight decoders).
 
-## The easy way
+## Quick Start (The Easy Way)
 
-You need Python 3, a `qwen35` GGUF model, and the tools that `check` lists. On Linux, type `python3` instead of `python`.
+> **Pre-built binaries:** For Tesla P100 (`sm_60`), you can download ready-to-run Windows (`.zip`) or Linux (`.tar.gz`) binaries from the GitHub **Releases** page instead of compiling from source.
 
-```
+To build and run from source (requires Python 3, CUDA Toolkit 12.9, and a supported GGUF model; use `python3` on Linux):
+
+```bash
 git clone https://github.com/engramsoftware/p100e-engine.git
 cd p100e-engine
 python p100e.py check
-python p100e.py setup
-python p100e.py start path/to/model.gguf
+python p100e.py setup --vision
+python p100e.py start path/to/Qwen4-35B-A3B.gguf --mmproj path/to/mmproj-Q8_0.gguf
 ```
 
-1. `check` says what is missing and how to fix it.
-2. `setup` builds the server. Add `--vision` for image input.
-3. `start` finds your GPUs and starts the server at `http://127.0.0.1:8080/v1`.
+1. `check` verifies your compiler, CMake, Ninja, CUDA 12.9, and GPUs.
+2. `setup --vision` builds `p100e-server` with native two-GPU image input (`nvit`). Omit `--vision` for a faster text-only build.
+3. `start` auto-detects your GPUs and model architecture (`qwen4exp` or `qwen35`), applies the fast production defaults automatically, and serves an OpenAI-compatible API at `http://127.0.0.1:8080/v1`.
+   - Add `--chats 4` for concurrent multi-chat.
+   - Add `--share` to listen on your LAN (automatically generates an API key in `keys.txt` and disables remote image URL fetching).
+   - Add `--dry-run` to inspect the exact command and defaults before launching.
 
-Then point any OpenAI-compatible app at that address. To let other machines connect, add `--share`, which also makes a key in `keys.txt`.
-
-The full walkthrough is in [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md).
+Full walkthrough: [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) · All flags: [docs/FLAGS.md](docs/FLAGS.md) · Copy-paste recipes: [docs/QUICKSTART.md](docs/QUICKSTART.md).
 
 ## What you get
 
@@ -157,7 +170,7 @@ Each layer is split across the GPUs (tensor parallel). Give the GPUs with `--p10
 - **3 GPUs:** the model does not divide by 3, so the shares are uneven. Each GPU always holds whole pieces: whole KV heads (with their query heads), whole delta-net head groups, and FFN / vocab rows in blocks of 256. For Qwen3.8-27B the default split is KV heads 2/1/1 and delta-net heads 4/8/4 (they move in fours because of the quant block size and kernel alignment). The FFN and vocab blocks then even out the rest: FFN 23/20/25 blocks and vocab 400/235/335 blocks, so each GPU holds the same number of weights (8.54 billion). The KV cache follows the KV heads, so the first GPU holds half of it. The split is printed at load.
 - **Unequal GPUs** (for example an RTX 3070, a P100 and a GTX 1660): give each GPU a relative weight with `--p100e-split 2,1,1` (server), `--split 2,1,1` (`p100e-run`) or the environment variable `P100E_SPLIT=2,1,1`. `2,1,1` gives the first GPU about half of every part. A weight list that would leave a GPU with no KV head, no head group or no block is refused at load with a message that names the part.
 
-The MTP draft block splits its small input projection evenly in 256-column blocks and ignores the weights. Saved sessions remember the split: a session file from another split is refused. Two or four GPUs without `--p100e-split` give exactly the same results as before this option existed.
+The MTP draft block splits its small input projection evenly in 256-column blocks and ignores the weights. Saved sessions remember the split: a session file from another split is refused. Two or four GPUs without `--p100e-split` give exactly the same results.
 
 ### Across machines (network tensor parallel)
 
@@ -208,14 +221,14 @@ src/nvit/       native vision encoder
 server/         p100e-server (HTTP layer on top of the engine)
 tools/          p100e-run, p100e-info, p100e-dequant and helper scripts
 tests/          unit and integration tests
-third_party/    vendored weight decoders and the llama.cpp fork code (MIT)
+third_party/    vendored weight decoders, the llama.cpp fork code and llama.cpp b12600 for the Inkling server (MIT)
 cmake/          CMake modules
 ```
 
 ## Limits
 
 - Linux has been run on one machine (Ubuntu, two P100s) with text and image input. Windows-only test helpers are not ported (see Build, Linux).
-- Built and tuned for the Qwen 3.8 `qwen35` architecture. Other architectures are not supported by the main engine.
+- Built and tuned for the Qwen 3.8 `qwen35` architecture. The `qwen4exp` expert engine (Qwen4-35B-A3B, Flash-Next) and the Inkling 2 Mini server are newer and less tested. Other architectures are not supported.
 - The server does not support audio or video input, embeddings, rerank, LoRA, slot save/restore, or `n_cmpl > 1`. It returns explicit errors for these.
 - Four-GPU tensor parallel is implemented and tested with virtual ranks on one GPU. It has not been measured on a real four-GPU machine.
 - Three-GPU and weighted splits are tested with virtual ranks on one GPU and a small random model only. They have not run on three real GPUs or on the 27B model yet.

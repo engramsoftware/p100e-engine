@@ -1,5 +1,5 @@
 // p100e-fast-gdn-verify-test: the MTP verify's batched delta net against the per-token path it
-// replaces. Reference = the old keep_states loop of tp_model::decode_layers: T sequential T = 1 gdn_layer calls, D2D
+// replaces. Reference = the keep_states loop of tp_model::decode_layers: T sequential T = 1 gdn_layer calls, D2D
 // copies of the ssm / conv state after every token but the last into the rollback snapshots, then one
 // matvec_quantize of the T output rows. New = ONE T-token gdn_layer whose kernels write the snapshots themselves
 // (gdn_prep: conv state after token t, gdn_scan: ssm state after token t, straight from the registers).
@@ -22,6 +22,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <functional>
+#include <numeric>
 #include <vector>
 
 #define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { printf("CUDA error %s at %s:%d\n", cudaGetErrorString(e_), __FILE__, __LINE__); exit(2); } } while (0)
@@ -89,22 +90,23 @@ constexpr float EPS = 1e-6f;
 // one shape's buffers; side 0 = reference (sequential), side 1 = batched
 struct Case {
     int Hk, Hv, C;
+    int tmax;   // rows every per-token buffer holds (default TMAX; test_multi_shape uses Ttot up to 23)
     size_t csz, ssz, qb;
     float *x, *al, *be, *z, *cw, *dtb, *ssa, *nw, *cs0, *st0;    // inputs (per trial)
     float *cs[2], *st[2], *a[2], *b[2], *y[2], *out[2], *csn[2], *ssn[2];
     void * q[2];
     F::GdnWeights gw;
-    Case(int hk, int hv) : Hk(hk), Hv(hv), C(2 * hk * D + hv * D) {
+    Case(int hk, int hv, int tm = TMAX) : Hk(hk), Hv(hv), tmax(tm), C(2 * hk * D + hv * D) {
         csz = (size_t) C * 3; ssz = (size_t) Hv * D * D;
-        qb = F::matvec_scratch_bytes((int64_t) Hv * D, TMAX);
-        x = (float *) dev_alloc((size_t) TMAX * C * 4); al = (float *) dev_alloc((size_t) TMAX * Hv * 4);
-        be = (float *) dev_alloc((size_t) TMAX * Hv * 4); z = (float *) dev_alloc((size_t) TMAX * Hv * D * 4);
+        qb = F::matvec_scratch_bytes((int64_t) Hv * D, tm);
+        x = (float *) dev_alloc((size_t) tm * C * 4); al = (float *) dev_alloc((size_t) tm * Hv * 4);
+        be = (float *) dev_alloc((size_t) tm * Hv * 4); z = (float *) dev_alloc((size_t) tm * Hv * D * 4);
         cw = (float *) dev_alloc(csz / 3 * 4 * 4); dtb = (float *) dev_alloc(Hv * 4); ssa = (float *) dev_alloc(Hv * 4);
         nw = (float *) dev_alloc(D * 4); cs0 = (float *) dev_alloc(csz * 4); st0 = (float *) dev_alloc(ssz * 4);
         for (int i = 0; i < 2; ++i) {
             cs[i] = (float *) dev_alloc(csz * 4); st[i] = (float *) dev_alloc(ssz * 4);
-            a[i] = (float *) dev_alloc((size_t) TMAX * Hv * 4); b[i] = (float *) dev_alloc((size_t) TMAX * Hv * 4);
-            y[i] = (float *) dev_alloc((size_t) TMAX * C * 4); out[i] = (float *) dev_alloc((size_t) TMAX * Hv * D * 4);
+            a[i] = (float *) dev_alloc((size_t) tm * Hv * 4); b[i] = (float *) dev_alloc((size_t) tm * Hv * 4);
+            y[i] = (float *) dev_alloc((size_t) tm * C * 4); out[i] = (float *) dev_alloc((size_t) tm * Hv * D * 4);
             csn[i] = (float *) dev_alloc((TMAX - 1) * csz * 4); ssn[i] = (float *) dev_alloc((TMAX - 1) * ssz * 4);
             q[i] = dev_alloc(qb);
         }
@@ -116,12 +118,12 @@ struct Case {
     // new random inputs and initial state; scales vary per trial so the state / activations cover many exponent ranges
     void randomize(int trial) {
         const float xs = 0.25f + 0.5f * (trial % 5), ss = trial % 3 == 0 ? 0.002f : trial % 3 == 1 ? 0.05f : 0.6f;
-        upload(x, host_rand((size_t) TMAX * C, xs));
-        auto ha = host_rand((size_t) TMAX * Hv, 2.0f);
+        upload(x, host_rand((size_t) tmax * C, xs));
+        auto ha = host_rand((size_t) tmax * Hv, 2.0f);
         if (trial % 4 == 3) for (size_t i = 0; i < ha.size(); i += 5) ha[i] = 25.0f + (float) (i % 7);   // softplus x > 20 branch
         upload(al, ha);
-        upload(be, host_rand((size_t) TMAX * Hv, 2.0f));
-        upload(z, host_rand((size_t) TMAX * Hv * D, 1.5f));
+        upload(be, host_rand((size_t) tmax * Hv, 2.0f));
+        upload(z, host_rand((size_t) tmax * Hv * D, 1.5f));
         upload(cw, host_rand((size_t) C * 4, 0.3f));
         upload(dtb, host_rand(Hv, 0.5f));
         auto hs = host_rand(Hv, 1.0f);
@@ -134,11 +136,11 @@ struct Case {
     void reset_side(int i, int T) {
         copy_dev(cs[i], cs0, csz * 4); copy_dev(st[i], st0, ssz * 4);
         copy_dev(a[i], al, (size_t) T * Hv * 4); copy_dev(b[i], be, (size_t) T * Hv * 4);
-        CK(cudaMemset(out[i], 0, (size_t) TMAX * Hv * D * 4));
+        CK(cudaMemset(out[i], 0, (size_t) tmax * Hv * D * 4));
         CK(cudaMemset(csn[i], 0xff, (TMAX - 1) * csz * 4)); CK(cudaMemset(ssn[i], 0xff, (TMAX - 1) * ssz * 4));
         CK(cudaMemset(q[i], 0, qb)); CK(cudaDeviceSynchronize());
     }
-    // the old decode_layers keep_states loop (rows: gdn_scan rows per block; 0 = auto, i.e. 128 at T = 1)
+    // the decode_layers keep_states loop (rows: gdn_scan rows per block; 0 = auto, i.e. 128 at T = 1)
     void run_seq(int i, int T, bool quant, int rows = 0) {
         for (int t = 0; t < T; ++t) {
             if (rows == 0) {
@@ -243,7 +245,7 @@ static void test_shape(const char * name, int Hk, int Hv, int trials) {
         }
         printf("  T=3 scan rows 64/32/16: %d checks, %d failures\n", g_checks - c0, g_fail - f0);
     }
-    // time per verify-layer call: old loop (T x (prep + scan) + 2(T-1) D2D snapshot copies + quantize) vs one call
+    // time per verify-layer call: the plain loop (T x (prep + scan) + 2(T-1) D2D snapshot copies + quantize) vs one call
     for (int T = 2; T <= 4; ++T) {
         c.randomize(1);
         c.reset_side(0, T); c.reset_side(1, T);
@@ -253,6 +255,198 @@ static void test_shape(const char * name, int Hk, int Hv, int trials) {
         printf("  time T=%d: per-token loop %.2f us (%d ops)  ->  batched %.2f us (2 kernels)   [T=1 decode call %.2f us]\n",
                T, t_old, 2 * T + 2 * (T - 1) + 1, t_new, t_one);
     }
+}
+
+// ---- gdn_layer_multi: several sequences in one call vs one gdn_layer per sequence (batched multi-sequence decode) ----
+// Every sequence must get bitwise its solo call's result: out rows, a16 rows, decay / beta, the final conv + ssm
+// state and its snapshots. Both gates (w.gate 0 = silu, 1 = sigmoid), both descriptor modes (pool states at
+// conv_base + slot * stride; pointer states: per-sequence state and snapshot pointers in device arrays) and both
+// nseq sources (host field; device header with the fixed grid z = F::GDN_NSEQ_CAP, entries past nseq holding
+// row0 = T = 0 and skipped). Solo reference: one gdn_layer per sequence with qbuf (T = 1..8 all pick the rows-128
+// fused path, the path the multi call always runs). Shapes: T = 1..8 solo, mixed T across up to 5 sequences.
+static void test_multi_shape(const char * name, int Hk, int Hv, int trials) {
+    printf("=== gdn_layer_multi %s: Hk=%d Hv=%d D=%d C=%d, %d random trials ===\n", name, Hk, Hv, D, 2 * Hk * D + Hv * D, trials);
+    // tmax 24: the widest shape's Ttot (23) must fit x / al / be / z / a / b / y / out (the shapes below)
+    Case c(Hk, Hv, 24);
+    constexpr int NSLOT = 6, NCAP = F::GDN_NSEQ_CAP;
+    // snapshot pool: the widest shape's snapshots plus the from-slot-1 offset ({5,8,3,1,6}: sum(T-1) = 18, +1)
+    constexpr int NSNAP = 32;
+    const size_t csz = c.csz, ssz = c.ssz;
+    // the multi side: 6 state slots (scrambled use), one snapshot pool of 16 slots
+    float * cpool = (float *) dev_alloc((size_t) NSLOT * csz * 4);
+    float * spool = (float *) dev_alloc((size_t) NSLOT * ssz * 4);
+    float * csnp = (float *) dev_alloc((size_t) NSNAP * csz * 4);
+    float * ssnp = (float *) dev_alloc((size_t) NSNAP * ssz * 4);
+    // the reference side: per-sequence state copies (side 0 of Case) + per-sequence snapshot areas
+    float * cref = (float *) dev_alloc((size_t) TMAX * csz * 4);   // one sequence at a time is enough
+    float * sref = (float *) dev_alloc(ssz * 4);
+    float * csr = (float *) dev_alloc((size_t) (TMAX - 1) * csz * 4);
+    float * ssr = (float *) dev_alloc((size_t) (TMAX - 1) * ssz * 4);
+    const size_t qb8 = F::matvec_scratch_bytes((int64_t) Hv * D, TMAX);   // the multi qbuf (only used while Ttot <= 8)
+    void * qM = dev_alloc(qb8);
+    int32_t * dd; CK(cudaMalloc(&dd, (size_t) NCAP * 4 * 4));
+    int32_t * dh; CK(cudaMalloc(&dh, 4));
+    float ** dcp, ** dsp, ** dcn, ** dsn;
+    CK(cudaMalloc(&dcp, NCAP * sizeof(float *))); CK(cudaMalloc(&dsp, NCAP * sizeof(float *)));
+    CK(cudaMalloc(&dcn, NCAP * sizeof(float *))); CK(cudaMalloc(&dsn, NCAP * sizeof(float *)));
+    std::vector<int32_t> hd((size_t) NCAP * 4, 0);
+    const std::vector<std::vector<int>> shapes = {
+        {1}, {2}, {3}, {4}, {5}, {6}, {7}, {8},
+        {1, 1, 1}, {8, 1, 5}, {2, 3, 1, 2}, {4, 4, 4, 4}, {5, 8, 3, 1, 6},
+    };
+    const int f0 = g_fail, c0 = g_checks;
+    for (int gate : {0, 1}) for (int mode : {0, 1, 2, 3}) {
+        // mode bits: 1 = pointer states, 2 = nseq from the device header (fixed grid)
+        c.gw.gate = gate;
+        const bool ptr = mode & 1, dev = mode & 2;
+        for (int tr = 0; tr < trials; ++tr)
+            for (const auto & Ts : shapes) {
+                c.randomize(300 + 13 * tr + gate * 7 + mode);
+                const int nseq = (int) Ts.size();
+                int Ttot = 0, maxT = 0;
+                for (int t : Ts) Ttot += t, maxT = std::max(maxT, t);
+                // pool slots in a scrambled order; snapshot slots: running sum of (T - 1) from slot 1
+                std::vector<int> slot(nseq), snap0(nseq);
+                {
+                    std::vector<int> sl(NSLOT); std::iota(sl.begin(), sl.end(), 0);
+                    for (int i = NSLOT - 1; i > 0; --i) std::swap(sl[i], sl[urand() % (i + 1)]);
+                    for (int i = 0; i < nseq; ++i) slot[i] = sl[i];
+                    int sn = 1;
+                    for (int i = 0; i < nseq; ++i) { snap0[i] = sn; sn += Ts[i] - 1; }
+                }
+                // every pool slot starts from the same fresh initial states (scrambled order exercised anyway)
+                for (int s = 0; s < NSLOT; ++s) {
+                    CK(cudaMemcpyAsync(cpool + (size_t) s * csz, c.cs0, csz * 4, cudaMemcpyDeviceToDevice, g_s));
+                    CK(cudaMemcpyAsync(spool + (size_t) s * ssz, c.st0, ssz * 4, cudaMemcpyDeviceToDevice, g_s));
+                }
+                CK(cudaMemsetAsync(csnp, 0xff, (size_t) NSNAP * csz * 4, g_s)); CK(cudaMemsetAsync(ssnp, 0xff, (size_t) NSNAP * ssz * 4, g_s));
+                CK(cudaMemsetAsync(c.out[1], 0, (size_t) Ttot * Hv * D * 4, g_s));
+                CK(cudaMemsetAsync(qM, 0, qb8, g_s));
+                if (ptr) {   // per-sequence state + snapshot pointers (device arrays)
+                    std::vector<float *> hc(NCAP, nullptr), hs(NCAP, nullptr), hn(NCAP, nullptr), hsn(NCAP, nullptr);
+                    for (int i = 0; i < nseq; ++i) {
+                        hc[i] = cpool + (size_t) slot[i] * csz; hs[i] = spool + (size_t) slot[i] * ssz;
+                        hn[i] = csnp + (size_t) snap0[i] * csz; hsn[i] = ssnp + (size_t) snap0[i] * ssz;
+                    }
+                    CK(cudaMemcpyAsync(dcp, hc.data(), NCAP * sizeof(float *), cudaMemcpyHostToDevice, g_s));
+                    CK(cudaMemcpyAsync(dsp, hs.data(), NCAP * sizeof(float *), cudaMemcpyHostToDevice, g_s));
+                    CK(cudaMemcpyAsync(dcn, hn.data(), NCAP * sizeof(float *), cudaMemcpyHostToDevice, g_s));
+                    CK(cudaMemcpyAsync(dsn, hsn.data(), NCAP * sizeof(float *), cudaMemcpyHostToDevice, g_s));
+                    CK(cudaStreamSynchronize(g_s));
+                }
+                // descriptor: row0 / T / slot / snapshot slot; device mode: the header int holds nseq and entries
+                // past nseq stay all zero (row0 = T = 0, their blocks must exit)
+                std::fill(hd.begin(), hd.end(), 0);
+                int r = 0;
+                for (int i = 0; i < nseq; ++i) {
+                    hd[i * 4] = r; hd[i * 4 + 1] = Ts[i]; hd[i * 4 + 2] = slot[i]; hd[i * 4 + 3] = snap0[i];
+                    r += Ts[i];
+                }
+                CK(cudaMemcpyAsync(dd, hd.data(), (size_t) NCAP * 4 * 4, cudaMemcpyHostToDevice, g_s));
+                CK(cudaMemcpyAsync(dh, &nseq, 4, cudaMemcpyHostToDevice, g_s));
+                CK(cudaStreamSynchronize(g_s));
+                // reference: one solo gdn_layer per sequence (its own state + snapshot buffers)
+                std::vector<std::vector<uint8_t>> qref;
+                r = 0;
+                for (int i = 0; i < nseq; ++i) {
+                    CK(cudaMemcpyAsync(cref, c.cs0, csz * 4, cudaMemcpyDeviceToDevice, g_s));
+                    CK(cudaMemcpyAsync(sref, c.st0, ssz * 4, cudaMemcpyDeviceToDevice, g_s));
+                    CK(cudaMemsetAsync(csr, 0xff, (size_t) (TMAX - 1) * csz * 4, g_s));
+                    CK(cudaMemsetAsync(ssr, 0xff, (size_t) (TMAX - 1) * ssz * 4, g_s));
+                    CK(cudaMemcpyAsync(c.a[0] + (size_t) r * Hv, c.al + (size_t) r * Hv, (size_t) Ts[i] * Hv * 4, cudaMemcpyDeviceToDevice, g_s));
+                    CK(cudaMemcpyAsync(c.b[0] + (size_t) r * Hv, c.be + (size_t) r * Hv, (size_t) Ts[i] * Hv * 4, cudaMemcpyDeviceToDevice, g_s));
+                    CK(cudaMemsetAsync(c.out[0] + (size_t) r * Hv * D, 0, (size_t) Ts[i] * Hv * D * 4, g_s));
+                    void * qi = dev_alloc(F::matvec_scratch_bytes((int64_t) Hv * D, Ts[i]));
+                    CK(cudaMemsetAsync(qi, 0, F::matvec_scratch_bytes((int64_t) Hv * D, Ts[i]), g_s));
+                    F::gdn_layer(c.x + (size_t) r * c.C, c.a[0] + (size_t) r * Hv, c.b[0] + (size_t) r * Hv,
+                                 c.z + (size_t) r * Hv * D, c.gw, cref, sref, c.y[0] + (size_t) r * c.C,
+                                 c.a[0] + (size_t) r * Hv, c.b[0] + (size_t) r * Hv, c.out[0] + (size_t) r * Hv * D,
+                                 Ts[i], Hk, Hv, D, EPS, g_s, qi, Ts[i] > 1 ? csr : nullptr, Ts[i] > 1 ? ssr : nullptr);
+                    CK(cudaStreamSynchronize(g_s));
+                    qref.push_back(bytes_of(qi, F::matvec_scratch_bytes((int64_t) Hv * D, Ts[i])));
+                    cudaFree(qi);
+                    r += Ts[i];
+                }
+                // multi call
+                CK(cudaMemcpyAsync(c.a[1], c.al, (size_t) Ttot * Hv * 4, cudaMemcpyDeviceToDevice, g_s));
+                CK(cudaMemcpyAsync(c.b[1], c.be, (size_t) Ttot * Hv * 4, cudaMemcpyDeviceToDevice, g_s));
+                F::gdn_multi m;
+                m.seqs = dd; m.nseq = nseq; m.Ttot = Ttot; m.maxT = maxT; m.nseq_dev = dev; m.hdr = dev ? dh : nullptr;
+                if (ptr) {
+                    m.conv_ptr = dcp; m.ssm_ptr = dsp; m.conv_snap_ptr = dcn; m.ssm_snap_ptr = dsn;
+                } else {
+                    m.conv_base = cpool; m.conv_slot = csz; m.ssm_base = spool; m.ssm_slot = ssz;
+                    m.conv_snap = csnp; m.ssm_snap = ssnp;
+                }
+                // qbuf: the a16 scratch layout (and gdn_layer_multi itself) caps at Ttot <= 8 rows
+                void * qMcur = Ttot <= 8 ? (void *) qM : nullptr;
+                F::gdn_layer_multi(c.x, c.a[1], c.b[1], c.z, c.gw, m, c.y[1], c.a[1], c.b[1], c.out[1], Hk, Hv, D, EPS, g_s, qMcur);
+                CK(cudaStreamSynchronize(g_s));
+                CK(cudaGetLastError());
+                // compare
+                char tag[96];
+                snprintf(tag, sizeof tag, "%s gate%d ptr%d dev%d %d seqs Ttot%d:", name, gate, ptr ? 1 : 0, dev ? 1 : 0,
+                         nseq, Ttot);
+                bool ok = true;
+                auto chk = [&](const char * what, const void * p0, const void * p1, size_t bytes) {
+                    char nm[192]; snprintf(nm, sizeof nm, "%s %s", tag, what);
+                    ok = same(nm, p0, p1, bytes) && ok;
+                };
+                chk("out", c.out[0], c.out[1], (size_t) Ttot * Hv * D * 4);
+                chk("decay (over alpha)", c.a[0], c.a[1], (size_t) Ttot * Hv * 4);
+                chk("beta (over beta)", c.b[0], c.b[1], (size_t) Ttot * Hv * 4);
+                if (Ttot <= 8) {   // a16: row r0 + t of the Ttot-row qM vs row t of each sequence's solo buffer
+                    const size_t ng = Hv * (D / 32), qs = ng * 16 * 4, ab = ng * 4;
+                    auto hm = bytes_of(qM, qb8);
+                    bool aok = true; r = 0;
+                    for (int i = 0; i < nseq; ++i) {
+                        for (int t = 0; t < Ts[i]; ++t) {
+                            aok = aok && !memcmp(hm.data() + (size_t) (r + t) * qs, qref[i].data() + (size_t) t * qs, qs);
+                            aok = aok && !memcmp(hm.data() + Ttot * qs + (size_t) (r + t) * ab,
+                                                 qref[i].data() + (size_t) Ts[i] * qs + (size_t) t * ab, ab);
+                        }
+                        r += Ts[i];
+                    }
+                    char nm[192]; snprintf(nm, sizeof nm, "%s a16 activation", tag);
+                    ++g_checks;
+                    if (!aok) { ++g_fail; printf("    %-60s %s\n", nm, "DIFF  FAIL"); }
+                    else if (g_verbose) printf("    %-60s %s\n", nm, "identical");
+                    ok = aok && ok;
+                }
+                // states + snapshots: a fresh solo gdn_layer per sequence (with its own snapshots) vs the multi result.
+                // Copy raw c.al / c.be into scratch c.a[0] / c.b[0] so gdn_prep_k runs once on the original alpha/beta.
+                r = 0;
+                for (int i = 0; i < nseq; ++i) {
+                    CK(cudaMemcpyAsync(cref, c.cs0, csz * 4, cudaMemcpyDeviceToDevice, g_s));
+                    CK(cudaMemcpyAsync(sref, c.st0, ssz * 4, cudaMemcpyDeviceToDevice, g_s));
+                    CK(cudaMemsetAsync(csr, 0xff, (size_t) (TMAX - 1) * csz * 4, g_s));
+                    CK(cudaMemsetAsync(ssr, 0xff, (size_t) (TMAX - 1) * ssz * 4, g_s));
+                    CK(cudaMemcpyAsync(c.a[0], c.al + (size_t) r * Hv, (size_t) Ts[i] * Hv * 4, cudaMemcpyDeviceToDevice, g_s));
+                    CK(cudaMemcpyAsync(c.b[0], c.be + (size_t) r * Hv, (size_t) Ts[i] * Hv * 4, cudaMemcpyDeviceToDevice, g_s));
+                    F::gdn_layer(c.x + (size_t) r * c.C, c.a[0], c.b[0],
+                                 c.z + (size_t) r * Hv * D, c.gw, cref, sref, c.y[0], c.a[0],
+                                 c.b[0], c.out[0], Ts[i], Hk, Hv, D, EPS, g_s, nullptr,
+                                 Ts[i] > 1 ? csr : nullptr, Ts[i] > 1 ? ssr : nullptr);
+                    CK(cudaStreamSynchronize(g_s));
+                    const float * cfin = cpool + (size_t) slot[i] * csz, * sfin = spool + (size_t) slot[i] * ssz;
+                    const float * csn = csnp + (size_t) snap0[i] * csz, * ssn = ssnp + (size_t) snap0[i] * ssz;
+                    char nm[192];
+                    snprintf(nm, sizeof nm, "%s seq %d: final conv state", tag, i);
+                    ok = same(nm, cref, cfin, csz * 4) && ok;
+                    snprintf(nm, sizeof nm, "%s seq %d: final ssm state", tag, i);
+                    ok = same(nm, sref, sfin, ssz * 4) && ok;
+                    for (int t = 0; t + 1 < Ts[i]; ++t) {
+                        snprintf(nm, sizeof nm, "%s seq %d snapshot %d: conv", tag, i, t);
+                        ok = same(nm, csr + (size_t) t * csz, csn + (size_t) t * csz, csz * 4) && ok;
+                        snprintf(nm, sizeof nm, "%s seq %d snapshot %d: ssm", tag, i, t);
+                        ok = same(nm, ssr + (size_t) t * ssz, ssn + (size_t) t * ssz, ssz * 4) && ok;
+                    }
+                    r += Ts[i];
+                }
+                (void) ok;
+            }
+    }
+    printf("  %d checks, %d failures\n", g_checks - c0, g_fail - f0);
 }
 
 // ---- strided inputs: the T > 1 fused step reads the projections in place from concatenated launches ----
@@ -387,6 +581,8 @@ int main(int argc, char ** argv) {
     CK(cudaStreamCreateWithFlags(&g_s, cudaStreamNonBlocking));
     test_shape("TP=2 shard (Qwen3.8-27B per GPU)", 8, 24, 24);
     test_shape("full (TP=1)", 16, 48, 8);
+    test_multi_shape("TP=2 shard", 8, 24, 6);
+    test_multi_shape("full", 16, 48, 2);
     test_gdn_strided(8, 24, 6);
     test_ew_strided(8704);
     test_attn_prep_strided();

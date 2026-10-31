@@ -124,6 +124,49 @@ static result run(engine & E, const std::vector<int32_t> & prompt, bool cache, i
     return r;
 }
 
+// a request that stays open between calls (the fork_open scenario): open + prefill + first token, then decode steps
+struct live {
+    int seq = -1, n_cached = 0;
+    std::vector<int32_t> toks, dr;
+    int32_t next = 0;
+};
+static live live_open(engine & E, const std::vector<int32_t> & prompt) {
+    live l;
+    std::vector<uint64_t> keys(prompt.begin(), prompt.end());
+    l.seq = E.seq_open_cached(keys, l.n_cached);
+    if (l.seq < 0) throw std::runtime_error("no sequence");
+    const int U = E.info().n_ubatch;
+    decode_res o;
+    for (int i = l.n_cached; i < (int) prompt.size();) {
+        const int c = std::min(U, (int) prompt.size() - i);
+        E.prefill(l.seq, std::vector<int32_t>(prompt.begin() + i, prompt.begin() + i + c), false, o);
+        i += c;
+    }
+    l.next = o.argmax.at(0);
+    l.toks.push_back(l.next);
+    l.dr = E.draft(l.seq, l.next, 3);
+    return l;
+}
+static void live_decode(engine & E, live & l, int gen) {
+    while ((int) l.toks.size() < gen) {
+        decode_req rq;
+        rq.seq = l.seq;
+        rq.logits = false;
+        rq.tokens.push_back(l.next);
+        rq.tokens.insert(rq.tokens.end(), l.dr.begin(), l.dr.end());
+        std::vector<decode_res> out;
+        E.decode({rq}, out);
+        const std::vector<int32_t> & g = out[0].argmax;
+        int keep = 1;
+        while (keep < (int) rq.tokens.size() && g[keep - 1] == rq.tokens[keep]) ++keep;
+        E.keep(l.seq, keep);
+        for (int j = 0; j < keep; ++j) l.toks.push_back(g[j]);
+        l.next = g[keep - 1];
+        l.dr = E.draft(l.seq, l.next, 3);
+    }
+    l.toks.resize(gen);
+}
+
 static int main_(int argc, char ** argv);
 int main(int argc, char ** argv) {
     try {
@@ -151,6 +194,7 @@ static int main_(int argc, char ** argv) {
     p.host_budget_mb = 2048;
     p.ckpt_budget_mb = 1024;
     int gen = 24, turns = 8;
+    bool only_fork = false;   // --only-fork: just the fork_open scenario (P100E_FORK_OPEN=1 to enable the fork)
     bool diag = false;   // --diag: logit margins and cached vs cache-off logit differences per request
     for (int i = 2; i < argc; ++i) {
         if (!strcmp(argv[i], "--devices") && i + 1 < argc) p.devices = parse_list(argv[++i]);
@@ -158,7 +202,9 @@ static int main_(int argc, char ** argv) {
         else if (!strcmp(argv[i], "--gen") && i + 1 < argc) gen = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--turns") && i + 1 < argc) turns = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--diag")) diag = true;
+        else if (!strcmp(argv[i], "--only-fork")) only_fork = true;
         else if (!strcmp(argv[i], "--ckpt-tail") && i + 1 < argc) p.ckpt_tail = atoi(argv[++i]);
+        else if (!strcmp(argv[i], "--mtp") && i + 1 < argc) p.mtp_k = atoi(argv[++i]);   // 0: a model without nextn
     }
     std::unique_ptr<engine> E = make_engine_tp(p);
     printf("%s\n", E->info().desc.c_str());
@@ -238,7 +284,7 @@ static int main_(int argc, char ** argv) {
     // ---- cross_chat ----
     const std::vector<int32_t> shared = rnd(1500, V);
     std::vector<int> reused;
-    for (int k = 0; k < 3; ++k) {
+    for (int k = 0; k < (only_fork ? 0 : 3); ++k) {
         std::vector<int32_t> pr{SPLIT};
         cat(pr, shared);
         cat(pr, rnd(200, V));   // per-chat part of the system message (no message start)
@@ -246,8 +292,8 @@ static int main_(int argc, char ** argv) {
         pr.push_back(SPLIT); cat(pr, rnd(3, V));
         reused.push_back(check(("chat" + std::to_string(k + 1)).c_str(), pr).n_cached);
     }
-    const bool cross_ok = lcp_on ? reused[2] >= 1500 : true;
-    printf("%s cross_chat: chat3 reused %d rows (%s)\n", cross_ok ? "PASS" : "FAIL", reused[2],
+    const bool cross_ok = lcp_on && !only_fork ? reused[2] >= 1500 : true;
+    if (!only_fork) printf("%s cross_chat: chat3 reused %d rows (%s)\n", cross_ok ? "PASS" : "FAIL", reused[2],
            lcp_on ? "expect >= 1500" : "LCP checkpoint off: informational");
     if (!cross_ok) fails++;
     // ---- rerender ----
@@ -256,7 +302,7 @@ static int main_(int argc, char ** argv) {
     conv.push_back(SPLIT); cat(conv, rnd(400, V));
     conv.push_back(SPLIT); cat(conv, rnd(3, V));
     int stuck = 0, last = 0;
-    for (int t = 0; t < turns; ++t) {
+    for (int t = 0; t < (only_fork ? 0 : turns); ++t) {
         const result c = check(("turn" + std::to_string(t + 1)).c_str(), conv, true);
         // reuse must reach the previous prompt's assistant start (its last 4 rows: SPLIT + 3)
         if (t > 0 && c.n_cached < last - 4) stuck++;
@@ -269,6 +315,45 @@ static int main_(int argc, char ** argv) {
     printf("%s rerender: %d of %d turns reused less than the previous prompt's assistant start\n",
            stuck == 0 ? "PASS" : "FAIL", stuck, turns - 1);
     if (stuck) fails++;
+    // ---- fork_open (P100E_FORK_OPEN=1): a new chat forks its prefix from a chat that is still running ----
+    // A (system prefix + a sys-end checkpoint at row 1501) stays open mid-decode while B, sharing that prefix, opens: with
+    // P100E_FORK_OPEN=1 B must start at A's checkpoint (n_cached == 1501) and both outputs equal their cache-off runs
+    // (cut at the same rows); without it B reuses nothing from A (informational).
+    {
+        const bool fo = getenv("P100E_FORK_OPEN") && atoi(getenv("P100E_FORK_OPEN")) > 0;
+        const int U = E->info().n_ubatch;
+        std::vector<int32_t> sys{SPLIT};
+        cat(sys, rnd(1500, V));
+        std::vector<int32_t> A = sys, B = sys;
+        A.push_back(SPLIT); cat(A, rnd(300, V)); A.push_back(SPLIT); cat(A, rnd(200, V)); A.push_back(SPLIT); cat(A, rnd(3, V));
+        B.push_back(SPLIT); cat(B, rnd(250, V)); B.push_back(SPLIT); cat(B, rnd(3, V));
+        const int sysck = 1501;   // the second message start: the sys-end checkpoint
+        auto cuts_of = [&](const std::vector<int32_t> & pr, int from) {   // rows where the cached run's prefill also ends
+            std::vector<int> add;
+            if (from > 0) add.push_back(from);
+            for (int x = from + U; x < (int) pr.size(); x += U) add.push_back(x);
+            if (from < sysck) add.push_back(sysck);
+            int nt = 0;
+            for (int i = (int) pr.size() - 1; i > from && nt < p.ckpt_tail; --i) if (pr[i] == SPLIT) { add.push_back(i); nt++; }
+            std::sort(add.begin(), add.end());
+            add.erase(std::unique(add.begin(), add.end()), add.end());
+            return add;
+        };
+        const result rA = run(*E, A, false, gen, false, cuts_of(A, 0));
+        const result rB = run(*E, B, false, gen, false, cuts_of(B, fo ? sysck : 0));
+        live a = live_open(*E, A);
+        live_decode(*E, a, 6);                 // A is mid-decode: busy
+        live b = live_open(*E, B);             // B opens next to the running A
+        live_decode(*E, b, gen);
+        E->seq_close(b.seq);
+        live_decode(*E, a, gen);               // A went on undisturbed
+        E->seq_close(a.seq);
+        const bool okB = b.toks == rB.toks, okA = a.toks == rA.toks, reused = fo ? b.n_cached == sysck : true;
+        printf("%s fork_open (%s): B reused %d rows from the running A (expect %d), B output %s cache-off, A output %s cache-off\n",
+               okA && okB && reused ? "PASS" : "FAIL", fo ? "P100E_FORK_OPEN=1" : "off, informational", b.n_cached,
+               fo ? sysck : 0, okB ? "==" : "DIFFERS FROM", okA ? "==" : "DIFFERS FROM");
+        if (!(okA && okB && reused)) fails++;
+    }
     const auto cs = E->cstats();
     printf("cache: %d entries (%d offloaded), %d checkpoints, hits %lld misses %lld\n", cs.entries, cs.offloaded,
            cs.ckpts, (long long) cs.hits, (long long) cs.misses);

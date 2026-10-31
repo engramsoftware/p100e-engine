@@ -190,7 +190,7 @@ static inline void ggml_cuda_pf_add_f16_into_f32(float * own, const half * peer,
 bool ggml_cuda_pf_xchg_engaged(int device_a, int device_b);
 
 // ---------------------------------------------------------------------------------------------------
-// Token-chunked exchange hook (for the integrate phase; consumer ported from Kmic-68/llama.cpp 1f92a1b48, MIT).
+// Token-chunked exchange hook (for a later port; consumer ported from Kmic-68/llama.cpp 1f92a1b48, MIT).
 //
 // A producer that computes a tensor-parallel partial (the last node of a meta-backend subgraph, a MUL_MAT) in n token
 // chunks calls ggml_cuda_pf_xchg_chunks_begin() before the first chunk and ggml_cuda_pf_xchg_chunks_mark() after the

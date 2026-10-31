@@ -13,6 +13,7 @@
 //  inner loops (QK: d * sum over the block; PV: (p * d) * q).
 #include "fast/attn_dec2.cuh"
 #include "fast/kv_page.cuh"
+#include "vram_guard.h"
 
 #include <cuda_fp16.h>
 #include <algorithm>
@@ -53,7 +54,7 @@ template <uint32_t KT, bool LEAN>
 __device__ __forceinline__ void stage_rows(const char * __restrict__ base, uint32_t rowb, int nk, uint32_t * st, int lane) {
     constexpr int S = stg<KT>::S, QB = stg<KT>::QB;
     // lane = (row r = lane & 7, chunk phase qd = lane >> 3): the lane's row address and smem destination are computed once
-    // and the chunks qd + 4 j are immediate offsets (the old flat (row, chunk) index needed a division by the chunk count
+    // and the chunks qd + 4 j are immediate offsets (a flat (row, chunk) index would need a division by the chunk count
     // and 64-bit address math per chunk: ~500 instructions per 8-row step for q8_0, now ~45)
     if constexpr (!LEAN && KT != KV_F16) {   // P100E_DEC2_LEAN=0: the original flat (row, chunk) loops (A/B reference)
         if constexpr (KT == KV_Q8_0) {   // 17 uint4 per row: 16 of quants (chunk c -> quarter c / 4) + the scales
@@ -199,12 +200,126 @@ __device__ __forceinline__ void dot_quarter(const uint32_t * __restrict__ row, c
     }
 }
 
+// ---- P100E_DEC2_H16 (q8_0 only): half-precision QK (H >= 1) and PV (H == 2) ----
+// Q in smem as half, per (head, quarter) 64 halves at a stride of QHQ = 36 words (= 4 mod 32: the 4 quarter addresses
+// of a warp's LDS.128 hit distinct bank groups, as the fp32 layout); head stride 4 * 36 words. Aliases the fp32 Qs.
+constexpr int QHQ = 36, QHS = 4 * QHQ;   // words
+constexpr int PVU = 4;                    // H == 2: V rows loaded per PV step
+constexpr int QI0 = GQA * QHS;            // Qs float index of the 6 score factors 2^-e_j (after the half queries)
+static_assert(QI0 + GQA <= GQA * QSTR, "H16 queries must fit in the fp32 Qs");
+__device__ __forceinline__ __half2 u2h2(uint32_t u) { return *reinterpret_cast<const __half2 *>(&u); }
+__device__ __forceinline__ uint32_t h22u(__half2 h) { return *reinterpret_cast<const uint32_t *>(&h); }
+// u = q8 word ^ 0x80808080 (bytes q + 128): bytes 0, 1 (sel 0x4140) or 2, 3 (0x4342) as half2 exactly: 0x64xx = 1024 + xx,
+// minus 1152 = q (integers below 2048 are exact in f16)
+template <uint32_t SEL> __device__ __forceinline__ __half2 mag8h(uint32_t u) {
+    return __hsub2(u2h2(__byte_perm(u, 0x64646464u, SEL)), u2h2(0x64806480u));
+}
+// H16 QK: lane (row r, quarter qd) dots its 64 dims (two 32-value q8 blocks) with the 6 half queries. Per block and
+// head one half2 chain of 16 HFMA2 (each half lane 16 products), folded into fp32 with the block scale. Bound: the
+// staged queries are pre-scaled by a power of two so |q| <= 8 (attn H16 staging), |k| <= 128, so every partial of a
+// half lane is <= 16 * 8 * 128 = 16384 < 65504 (no overflow; relative rounding 2^-11 per step).
+__device__ __forceinline__ void dot_quarter_h(const uint32_t * __restrict__ row, const uint4 * __restrict__ Qh, int qd,
+                                              float (&c)[GQA]) {
+    constexpr int QB = stg<KV_Q8_0>::QB;
+    const uint32_t sw = row[qd * QB];
+    const uint32_t * w = row + qd * QB + 1;
+    const uint4 * Q4 = Qh + qd * (QHQ / 4);
+#pragma unroll
+    for (int bl = 0; bl < 2; ++bl) {
+        __half2 t[GQA];
+#pragma unroll
+        for (int j = 0; j < GQA; ++j) t[j] = u2h2(0u);
+#pragma unroll
+        for (int k = 0; k < 4; ++k) {   // 8 dims per step: two K words, one LDS.128 of Q per head
+            const uint32_t u0 = w[bl * 8 + 2 * k] ^ 0x80808080u, u1 = w[bl * 8 + 2 * k + 1] ^ 0x80808080u;
+            const __half2 k0 = mag8h<0x4140>(u0), k1 = mag8h<0x4342>(u0);
+            const __half2 k2 = mag8h<0x4140>(u1), k3 = mag8h<0x4342>(u1);
+#pragma unroll
+            for (int j = 0; j < GQA; ++j) {
+                const uint4 q = Q4[j * (QHS / 4) + bl * 4 + k];
+                __half2 s = __hfma2(u2h2(q.x), k0, t[j]);
+                s = __hfma2(u2h2(q.y), k1, s);
+                s = __hfma2(u2h2(q.z), k2, s);
+                t[j] = __hfma2(u2h2(q.w), k3, s);
+            }
+        }
+        const float d = h2f(bl ? sw >> 16 : sw & 0xffffu);
+#pragma unroll
+        for (int j = 0; j < GQA; ++j) {
+            const float2 f = __half22float2(t[j]);
+            const float s = __fadd_rn(f.x, f.y);
+            c[j] = bl ? __fmaf_rn(d, s, c[j]) : __fmul_rn(d, s);
+        }
+    }
+}
+
+// H >= 1 K staging, split into load (to registers) and store (to the warp's buffer) so the next 8 rows' global loads
+// are in flight while the current 8 are dotted (same lane mapping and bytes as stage_rows<KV_Q8_0, true>)
+struct krows { uint4 v[4], sv; };
+__device__ __forceinline__ void kload(const char * __restrict__ base, uint32_t rowb, int nk, int lane, krows & R) {
+    const int r = lane & 7, qd = lane >> 3;
+    if (r >= nk) return;
+    const uint4 * src = reinterpret_cast<const uint4 *>(base + (uint32_t) r * rowb);
+#pragma unroll
+    for (int j = 0; j < 4; ++j) R.v[j] = src[1 + qd + 4 * j];
+    if (qd == 0) R.sv = src[0];
+}
+__device__ __forceinline__ void kstore(uint32_t * st, int nk, int lane, const krows & R) {
+    constexpr int S = stg<KV_Q8_0>::S, QB = stg<KV_Q8_0>::QB;
+    const int r = lane & 7, qd = lane >> 3;
+    if (r >= nk) return;
+    uint32_t * row = st + r * S;
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+        uint32_t * d = row + j * QB + 1 + qd * 4;
+        d[0] = R.v[j].x; d[1] = R.v[j].y; d[2] = R.v[j].z; d[3] = R.v[j].w;
+    }
+    if (qd == 0) { row[0] = R.sv.x; row[QB] = R.sv.y; row[2 * QB] = R.sv.z; row[3 * QB] = R.sv.w; }
+}
+
+// H == 2 PV step: PVU V rows from row kk0 (clamp = 1: row min(kk0 + u, nk - 1)), per key and head pair one shuffle of
+// half2(p'_2i, p'_2i+1) from lane kk0 + u, one HMUL2 by the block scale (f16, exact), 8 HFMA2 into the half2 sums.
+__device__ __forceinline__ void pv_h16_step(const char * __restrict__ pv, const char * __restrict__ pdv, uint32_t rowb,
+                                            int kk0, int clamp, int nk, const uint32_t (&pp)[GQA / 2],
+                                            __half2 (&ah)[GQA][4]) {
+    uint2 xv[PVU];
+    uint32_t dr[PVU];
+#pragma unroll
+    for (int u = 0; u < PVU; ++u) {
+        const uint32_t o = clamp ? (uint32_t) min(kk0 + u, nk - 1) * rowb : (uint32_t) u * rowb;
+        xv[u] = *reinterpret_cast<const uint2 *>(pv + o);
+        dr[u] = *reinterpret_cast<const uint16_t *>(pdv + o);
+    }
+#pragma unroll
+    for (int u = 0; u < PVU; ++u) {
+        const uint32_t a = xv[u].x ^ 0x80808080u, b = xv[u].y ^ 0x80808080u;
+        const __half2 v0 = mag8h<0x4140>(a), v1 = mag8h<0x4342>(a);
+        const __half2 v2 = mag8h<0x4140>(b), v3 = mag8h<0x4342>(b);
+        const __half2 d2 = u2h2(dr[u] | (dr[u] << 16));
+#pragma unroll
+        for (int jp = 0; jp < GQA / 2; ++jp) {
+            const __half2 pd = __hmul2(u2h2(__shfl_sync(0xffffffff, pp[jp], kk0 + u)), d2);
+            const __half2 p0 = __low2half2(pd), p1 = __high2half2(pd);
+#pragma unroll
+            for (int e = 0; e < 4; ++e) {
+                const __half2 v = e == 0 ? v0 : e == 1 ? v1 : e == 2 ? v2 : v3;
+                ah[2 * jp][e] = __hfma2(p0, v, ah[2 * jp][e]);
+                ah[2 * jp + 1][e] = __hfma2(p1, v, ah[2 * jp + 1][e]);
+            }
+        }
+    }
+}
+
 // grid (T, Hkv, nsplit), 128 threads. Block (t, hk, sp): token t (position p0 + t, keys 0..p0+t; posr: position
 // posr[t] of row t's own sequence), the 6 q heads of kv head hk, key tiles sp, sp + nsplit, ... of KB keys. Writes the
 // block's (max, sum, unnormalised output) per head. pg: paged cache addressing (fast/kv_page.cuh), per row.
-template <uint32_t KT, bool LEAN>
+// H (P100E_DEC2_H16, q8_0 + LEAN only): 0 = fp32 (the original code, untouched), 1 = half QK, 2 = half QK + half PV.
+// HK (H >= 1 only): Hkv as a compile-time constant (0 = the kernel parameter; 2 = the TP=2 Qwen3.8-27B shape).
+// PF (H == 2 only, P100E_DEC2_H16_PF, default 1): K rows of the next 8-row step loaded during the current step's dots
+// (bit-identical to PF = 0; 168 registers with it, 147 without; with H == 1 it would need 194).
+template <uint32_t KT, bool LEAN, int H = 0, int HK = 0, bool PF = false>
 // Registers (sm_60): q8_0 / q4_0 168 = 3 blocks per SM, so the 3 x SMs / Hkv split streams of one call fit in one wave;
-// f16 176 (2 blocks, as before paging). Keep it so: holding the page-table pointer and per-head bases live across the
+// f16 176 (2 blocks). Keep it so: holding the page-table pointer and per-head bases live across the
 // key loop pushed q4_0 to 175 registers (2 blocks per SM: tg64 -14 % at 128K); the group address is now rebuilt from the
 // kernel parameters and a 32-bit table offset.
 __global__ void __launch_bounds__(NT) dec2_k(const float * __restrict__ q, const char * __restrict__ kc,
@@ -226,7 +341,7 @@ __global__ void __launch_bounds__(NT) dec2_k(const float * __restrict__ q, const
     const int n = (posr ? posr[t] : p0 + t) + 1;   // keys visible to token t
     // 32-bit address arithmetic below the cache bases (cheaper on sm_60 than 64-bit): a contiguous cache and each paged
     // pool region (one layer's K or V pages) stay below 4 GiB (attn_decode2 / tp_model::alloc_pool check it)
-    const uint32_t rowb = (uint32_t) (Hkv * HB);
+    const uint32_t rowb = (uint32_t) ((HK ? HK : Hkv) * HB);
     // row t's page table as a 32-bit offset into pg.pt (a kernel parameter): fewer live registers than a pointer
     const int toff = pg.pt && pg.rtab ? pg.rtab[t] : 0;
     if (sp * KB >= n) {   // no keys for this stream (short contexts): only the "empty" marker, the combine skips it
@@ -238,11 +353,47 @@ __global__ void __launch_bounds__(NT) dec2_k(const float * __restrict__ q, const
         return;
     }
 
-    for (int i = threadIdx.x; i < GQA * DH; i += NT) {   // Qs[j][quarter * 68 + (d % 64)] = q * scale
-        const int j = i >> 8, d = i & 255;
-        Qs[j * QSTR + (d >> 6) * 68 + (d & 63)] = __fmul_rn(q[((size_t) t * Hq + hk * GQA + j) * DH + d], scale);
+    if constexpr (H == 0) {
+        for (int i = threadIdx.x; i < GQA * DH; i += NT) {   // Qs[j][quarter * 68 + (d % 64)] = q * scale
+            const int j = i >> 8, d = i & 255;
+            Qs[j * QSTR + (d >> 6) * 68 + (d & 63)] = __fmul_rn(q[((size_t) t * Hq + hk * GQA + j) * DH + d], scale);
+        }
+        __syncthreads();
+    } else {
+        // half queries: x = q * scale (fp32, as mode 0), head amax a, e = 3 - exponent(a) so that a * 2^e in [4, 8);
+        // staged half(x * 2^e) (|.| <= 8: the QK overflow bound), the scores are multiplied back by 2^-e (exact).
+        // Depends only on row t's own query: T and split invariant.
+        float x[GQA][2], a[GQA];
+#pragma unroll
+        for (int j = 0; j < GQA; ++j) {
+#pragma unroll
+            for (int e = 0; e < 2; ++e)
+                x[j][e] = __fmul_rn(q[((size_t) t * Hq + hk * GQA + j) * DH + threadIdx.x + e * NT], scale);
+            a[j] = fmaxf(fabsf(x[j][0]), fabsf(x[j][1]));
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) a[j] = fmaxf(a[j], __shfl_xor_sync(0xffffffff, a[j], o));
+        }
+        if (lane == 0) {
+#pragma unroll
+            for (int j = 0; j < GQA; ++j) sm_m[w][j] = a[j];   // sm_m reused: rewritten only after the key loop
+        }
+        __syncthreads();
+        __half * Qh = reinterpret_cast<__half *>(Qs);
+#pragma unroll
+        for (int j = 0; j < GQA; ++j) {
+            const float am = fmaxf(fmaxf(sm_m[0][j], sm_m[1][j]), fmaxf(sm_m[2][j], sm_m[3][j]));
+            int ex = 0;
+            if (am > 0.0f && am <= 3.0e38f) { frexpf(am, &ex); ex = min(60, max(-60, 3 - ex)); }
+            const float pw = __int_as_float((127 + ex) << 23);
+            if (threadIdx.x == 0) Qs[QI0 + j] = __int_as_float((127 - ex) << 23);   // 2^-e, past the half queries
+#pragma unroll
+            for (int e = 0; e < 2; ++e) {
+                const int d = threadIdx.x + e * NT;
+                Qh[2 * (j * QHS + (d >> 6) * QHQ) + (d & 63)] = __float2half_rn(__fmul_rn(x[j][e], pw));
+            }
+        }
+        __syncthreads();
     }
-    __syncthreads();
 
     float m[GQA], l[GQA], acc[GQA][8];
 #pragma unroll
@@ -273,11 +424,18 @@ __global__ void __launch_bounds__(NT) dec2_k(const float * __restrict__ q, const
         float sc[GQA];
 #pragma unroll
         for (int j = 0; j < GQA; ++j) sc[j] = NEG_INF;
+        [[maybe_unused]] krows kr;
+        if constexpr (PF) kload(gk, rowb, nk, lane, kr);
         for (int s8 = 0; s8 * SR < nk; ++s8) {
-            stage_rows<KT, LEAN>(gk + (uint32_t) (s8 * SR) * rowb, rowb, nk - s8 * SR, st, lane);
+            if constexpr (!PF) stage_rows<KT, LEAN>(gk + (uint32_t) (s8 * SR) * rowb, rowb, nk - s8 * SR, st, lane);
+            else kstore(st, nk - s8 * SR, lane, kr);
             __syncwarp();
+            if constexpr (PF) {   // next 8 rows in flight during this step's dots
+                if ((s8 + 1) * SR < nk) kload(gk + (uint32_t) ((s8 + 1) * SR) * rowb, rowb, nk - (s8 + 1) * SR, lane, kr);
+            }
             float c[GQA];
-            dot_quarter<KT>(st + r * S, Qs, qd, c);
+            if constexpr (H == 0) dot_quarter<KT>(st + r * S, Qs, qd, c);
+            else dot_quarter_h(st + r * S, reinterpret_cast<const uint4 *>(Qs), qd, c);
 #pragma unroll
             for (int j = 0; j < GQA; ++j) {
                 c[j] = __fadd_rn(c[j], __shfl_xor_sync(0xffffffff, c[j], 8));
@@ -286,6 +444,64 @@ __global__ void __launch_bounds__(NT) dec2_k(const float * __restrict__ q, const
             }
             __syncwarp();   // staging buffer reused by the next step
         }
+        if constexpr (H > 0) {   // undo the half queries' power-of-two scale (exact)
+#pragma unroll
+            for (int j = 0; j < GQA; ++j) sc[j] = __fmul_rn(sc[j], Qs[QI0 + j]);
+        }
+        if constexpr (H == 2) {
+            // ---- online softmax, H16: weights relative to the GROUP max mx, p' = exp(s - mx) in (0, 1] (one key of
+            // the group has p' = 1, so the half PV terms stay in the normal f16 range however small the group is next
+            // to the running max); the group factor g = exp(mx - mnew) is applied in fp32 when the half sums fold ----
+            uint32_t pp[GQA / 2];   // lane L: half2(p'_2i, p'_2i+1) of key k0 + L
+            float g[GQA];
+#pragma unroll
+            for (int j = 0; j < GQA; ++j) {
+                float mx = sc[j];
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) mx = fmaxf(mx, __shfl_xor_sync(0xffffffff, mx, o));   // finite: nk >= 1
+                const float mnew = fmaxf(m[j], mx);
+                const float f = m[j] == NEG_INF ? 0.0f : expf(m[j] - mnew);
+                g[j] = expf(mx - mnew);
+                const float pj = lane < nk ? expf(sc[j] - mx) : 0.0f;
+                float ps = pj;
+#pragma unroll
+                for (int o = 16; o > 0; o >>= 1) ps = __fadd_rn(ps, __shfl_xor_sync(0xffffffff, ps, o));
+                l[j] = __fmaf_rn(l[j], f, __fmul_rn(g[j], ps));
+#pragma unroll
+                for (int d = 0; d < 8; ++d) acc[j][d] = __fmul_rn(acc[j][d], f);
+                m[j] = mnew;
+                if (j & 1) pp[j >> 1] = h22u(__halves2half2(__float2half_rn(sc[j - 1]), __float2half_rn(pj)));
+                else sc[j] = pj;   // sc[j] is dead now: holds p'_j until its pair is packed
+            }
+            // ---- PV, H16: lane = 8 dims as 4 half2; per key and head pair one shuffle and one HMUL2 (p' * d, d is
+            // the f16 block scale of the lane's block), per head 4 HFMA2 into a half2 sum over the group's <= 32 keys.
+            // Bound: |sum| <= 32 * max |p' d q| <= 32 * amax(V block) (f16 overflow only if a V block's amax > 2047) ----
+            __half2 ah[GQA][4];
+#pragma unroll
+            for (int j = 0; j < GQA; ++j)
+#pragma unroll
+                for (int e = 0; e < 4; ++e) ah[j][e] = u2h2(0u);
+            // V rows: lane's 8 quants at +16 + 8 lane, its block scale at +2 (lane / 4). Full groups (nk == 32, all but
+            // a stream's last group) run without per-key bounds checks, the row offsets are immediates when Hkv is a
+            // template constant (HK); a partial group clamps the row to nk - 1 (weight p' = 0 there: adds exact zeros)
+            const char * pv = gv + DH / 32 * 2 + lane * 8, * pdv = gv + (lane >> 2) * 2;
+            if (nk == 32) {
+#pragma unroll 1
+                for (int kk0 = 0; kk0 < 32; kk0 += PVU, pv += PVU * rowb, pdv += PVU * rowb)
+                    pv_h16_step(pv, pdv, rowb, kk0, 0, 32, pp, ah);
+            } else {
+#pragma unroll 1
+                for (int kk0 = 0; kk0 < nk; kk0 += PVU) pv_h16_step(pv, pdv, rowb, kk0, 1, nk, pp, ah);
+            }
+#pragma unroll
+            for (int j = 0; j < GQA; ++j)   // fold: acc += g * (the group's half sums), fp32
+#pragma unroll
+                for (int e = 0; e < 4; ++e) {
+                    const float2 f2 = __half22float2(ah[j][e]);
+                    acc[j][2 * e] = __fmaf_rn(g[j], f2.x, acc[j][2 * e]);
+                    acc[j][2 * e + 1] = __fmaf_rn(g[j], f2.y, acc[j][2 * e + 1]);
+                }
+        } else {
         // ---- online softmax over the warp's keys ----
         float p[GQA];
 #pragma unroll
@@ -351,6 +567,7 @@ __global__ void __launch_bounds__(NT) dec2_k(const float * __restrict__ q, const
                 }
             }
         }
+        }   // H != 2
     }
 
     // ---- merge the 4 warps in order: ((w0 + w1) + (w2 + w3)) through shared memory ----
@@ -463,17 +680,52 @@ Scr * scr_for(int dev, cudaStream_t s) {
     return &g_s2[g_ns2++].sc;
 }
 
+bool scr_ensure(Scr & sc, size_t need) {
+    if (need <= sc.cap) return true;
+    if (sc.acc) cudaFree(sc.acc);
+    if (sc.ml) cudaFree(sc.ml);
+    sc.acc = sc.ml = nullptr;
+    sc.cap = 0;
+    if (p100e::vram::dev_malloc(&sc.acc, need * DH * sizeof(float), "decode attention scratch (dec2 acc)") != cudaSuccess ||
+        p100e::vram::dev_malloc(&sc.ml, need * 2 * sizeof(float), "decode attention scratch (dec2 ml)") != cudaSuccess) {
+        cudaGetLastError();
+        fprintf(stderr, "p100e::fast::attn_decode2: scratch allocation failed\n");
+        return false;
+    }
+    sc.cap = need;
+    return true;
+}
+
 } // namespace
+
+// the split scratch of (current device, stream s) at its largest size now (VRAM lock: nothing allocates on the first
+// decode); the same size attn_decode2 asks for, so the first call finds it and keeps it
+bool attn_dec2_reserve(int Hq, int Hkv, cudaStream_t s) {
+    int dev = 0;
+    cudaGetDevice(&dev);
+    Scr * scp = scr_for(dev, s);
+    if (!scp) return false;
+    return scr_ensure(*scp, (size_t) MAX_T * Hq * attn_dec2_nsplit(Hkv));
+}
 
 static int g_split_override = 0;
 // P100E_DEC2_LEAN (default 1): lean K-row staging for q8_0 / q4_0 (bit-identical to 0, the original staging loops).
 // Read on first use and again by attn_dec2_reload_env() (the A/B bench; the choice is baked into captured graphs).
 static int g_lean = -1;
+// P100E_DEC2_H16 (default 0, q8_0 cache with LEAN only): 0 = fp32 (bit-identical to before), 1 = half-precision QK,
+// 2 = half-precision QK and PV (output-changing, small:). Re-read with LEAN.
+static int g_h16 = 0, g_h16pf = 1;
 bool attn_dec2_reload_env() {
     const char * e = getenv("P100E_DEC2_LEAN");
     const int v = e && *e ? (atoi(e) != 0) : 1;
-    const bool ch = g_lean != v;
+    const char * eh = getenv("P100E_DEC2_H16");
+    const int h = eh && *eh ? std::min(2, std::max(0, atoi(eh))) : 0;
+    const char * ep = getenv("P100E_DEC2_H16_PF");
+    const int pf = ep && *ep ? (atoi(ep) != 0) : 1;
+    const bool ch = g_lean != v || g_h16 != h || g_h16pf != pf;
     g_lean = v;
+    g_h16 = h;
+    g_h16pf = pf;
     return ch;
 }
 void attn_dec2_set_nsplit(int n) { g_split_override = n; }
@@ -500,21 +752,9 @@ bool attn_decode2(const float * q, const kv_cache & c, float * out, int T, int p
     Scr * scp = scr_for(dev, s);
     if (!scp) { fprintf(stderr, "p100e::fast::attn_decode2: too many streams\n"); return false; }
     Scr & sc = *scp;
-    // allocated once at the largest T (pointers stay fixed for captured graphs; first call is an eager warm-up)
-    const size_t need = (size_t) MAX_T * Hq * nsplit;
-    if (need > sc.cap) {
-        if (sc.acc) cudaFree(sc.acc);
-        if (sc.ml) cudaFree(sc.ml);
-        sc.acc = sc.ml = nullptr;
-        sc.cap = 0;
-        if (cudaMalloc(&sc.acc, need * DH * sizeof(float)) != cudaSuccess ||
-            cudaMalloc(&sc.ml, need * 2 * sizeof(float)) != cudaSuccess) {
-            cudaGetLastError();
-            fprintf(stderr, "p100e::fast::attn_decode2: scratch allocation failed\n");
-            return false;
-        }
-        sc.cap = need;
-    }
+    // allocated once at the largest T (pointers stay fixed for captured graphs; first call is an eager warm-up);
+    // attn_dec2_reserve allocates it at load (VRAM lock)
+    if (!scr_ensure(sc, (size_t) MAX_T * Hq * nsplit)) return false;
     const dim3 grid(T, c.Hkv, nsplit);
     const char * kc = (const char *) c.k, * vc = (const char *) c.v;
     const kv_pg pg = kv_pg_of(c);
@@ -522,7 +762,14 @@ bool attn_decode2(const float * q, const kv_cache & c, float * out, int T, int p
     const bool lean = g_lean != 0;
 #define DEC2_LAUNCH(KT_) (lean ? dec2_k<KT_, true> : dec2_k<KT_, false>)<<<grid, NT, 0, s>>>(q, kc, vc, sc.acc, sc.ml, p0, p0_dev, Hq, c.Hkv, scale, nsplit, pg, pos_rows)
     if (c.type == KV_F16) DEC2_LAUNCH(KV_F16);
-    else if (c.type == KV_Q8_0) DEC2_LAUNCH(KV_Q8_0);
+    else if (c.type == KV_Q8_0) {
+#define DEC2_H16(H_, HK_, PF_) dec2_k<KV_Q8_0, true, H_, HK_, PF_><<<grid, NT, 0, s>>>(q, kc, vc, sc.acc, sc.ml, p0, p0_dev, Hq, c.Hkv, scale, nsplit, pg, pos_rows)
+        if (lean && g_h16 == 1) { if (c.Hkv == 2) DEC2_H16(1, 2, false); else DEC2_H16(1, 0, false); }
+        else if (lean && g_h16 == 2 && g_h16pf) { if (c.Hkv == 2) DEC2_H16(2, 2, true); else DEC2_H16(2, 0, true); }
+        else if (lean && g_h16 == 2) { if (c.Hkv == 2) DEC2_H16(2, 2, false); else DEC2_H16(2, 0, false); }
+        else DEC2_LAUNCH(KV_Q8_0);
+#undef DEC2_H16
+    }
     else DEC2_LAUNCH(KV_Q4_0);
 #undef DEC2_LAUNCH
     dec2_combine_k<<<T * Hq, DH, 0, s>>>(sc.acc, sc.ml, out, nsplit, p0, p0_dev, Hq, pos_rows);

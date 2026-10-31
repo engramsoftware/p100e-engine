@@ -214,7 +214,7 @@ gated_delta_net_cuda(const float * q,
 //   walk: Ported from Kmic-68/llama.cpp 1b29f55de (MIT) (GGML_PF_GDN_WALK=1). Tokens are visited in
 //         order, so the per-token q/k/v addresses and the g/beta offset are stepped instead of
 //         recomputed (sm_60 has no native 64-bit multiply). Addressing only, so bit-identical.
-// pf-gdn adaptation: both keep this fork's prologue (folded state GET_ROWS, node-preserving) and the
+// Adaptation: both keep this fork's prologue (folded state GET_ROWS, node-preserving) and the
 // folded beta sigmoid (beta_sig != nullptr), which Kmic's kernel does not have.
 template <int S_v, bool keep_rs_t, bool pipe, bool walk>
 __global__ void __launch_bounds__((ggml_cuda_get_physical_warp_size() < S_v ? ggml_cuda_get_physical_warp_size() : S_v) * 4, 2)
@@ -675,7 +675,7 @@ static void ggml_cuda_op_gated_delta_net_impl(
         // Ported from Kmic-68/llama.cpp 77e05601d (MIT): opt-in chunked prefill form / fp64 reference
         // (gdn-chunked.cu). Returns false unless GGML_CUDA_GDN_CHUNKED or GGML_CUDA_GDN_REF is set,
         // so by default the shipped recurrence below runs exactly as before.
-        // pf-gdn: our beta-sigmoid and state-gather fusions are passed through.
+        // the beta-sigmoid and state-gather fusions are passed through.
         if (S_v == 128) {
             const ggml_cuda_gdn_alt_args a = { q_d, k_d, v_d, g_d, b_d,
                 s_rows_d != nullptr ? s_base_d : s_d, dst_d, state_d,

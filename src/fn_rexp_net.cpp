@@ -139,7 +139,7 @@ void rexp_sock::close() { if (ok()) { close_fd(S(fd_)); fd_ = ~(uint64_t) 0; } }
 rexp_sock rexp_sock::accept_one(const std::string & host, int port, int timeout_ms) {
     startup();
     // P100E_NET_KEY_FILE set: a peer must pass the key handshake; one that fails (or a stray connect) is dropped and the
-    // listener keeps waiting. Unset (one warning): the first connection is taken, as before.
+    // listener keeps waiting. Unset (one warning): the first connection is taken.
     const net_key & key = net_auth_key();
     sock_t ls = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
     if (ls == BAD) throw std::runtime_error("rexp: socket() failed");
@@ -187,7 +187,7 @@ rexp_sock rexp_sock::accept_one(const std::string & host, int port, int timeout_
 
 rexp_sock rexp_sock::connect_to(const std::string & host, int port, int timeout_ms) {
     startup();
-    const net_key & key = net_auth_key();   // P100E_NET_KEY_FILE (unset: one warning, no handshake, as before)
+    const net_key & key = net_auth_key();   // P100E_NET_KEY_FILE (unset: one warning, no handshake)
     const auto t0 = std::chrono::steady_clock::now();
     while (true) {
         addrinfo hints{}, * res = nullptr;

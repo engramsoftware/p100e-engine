@@ -34,6 +34,9 @@ inline int64_t ram_reserve_mb(int64_t opt) {
 uint64_t ram_available_bytes();
 
 // true when allocating `need` bytes leaves >= reserve_mb MiB of `avail`; else msg says why (what = what is allocated)
+// one line of this process's memory for logs: Linux VmRSS / VmLck / VmPin, Windows working set / private bytes
+std::string proc_mem_summary();
+
 inline bool ram_check(uint64_t need, uint64_t avail, int64_t reserve_mb, const char * what, std::string & msg) {
     if (reserve_mb <= 0 || avail == 0) return true;   // off, or the OS did not say
     const uint64_t reserve = (uint64_t) reserve_mb << 20;

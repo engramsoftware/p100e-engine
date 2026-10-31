@@ -10,7 +10,7 @@
 //   Without --mtp-adaptive every K is fixed (the gates); the library default mode (mtp_opts{}, src/tp_mtp.h) is
 //   `--mtp 3 --mtp-adaptive 0.5`. P100E_MTP_CHECK=1: bitwise logit check of every used verify row (counts per run).
 //   MTP prompts longer than --ubatch run as ubatch chunks, each followed by the draft head's KV-only catch-up
-//   (P100E_MTP_KV_ONLY=0: the old full catch-up, prompt <= max batch - 1); P100E_MTP_PROF=1 prints prompt / catch-up times.
+//   (P100E_MTP_KV_ONLY=0: the full catch-up, prompt <= max batch - 1); P100E_MTP_PROF=1 prints prompt / catch-up times.
 //   [--kv f16|q8_0|q4_0]: attention KV cache type (tensor parallel path; default q8_0)
 //   [--ubatch U]: max tokens per forward (prompts / --bench pp longer than U run as U-token chunks; default: whole prompt)
 //   [--bench-depth D1,D2,..]: with --bench pp tg (and --devices), for each depth in increasing order: fill the context up
@@ -530,6 +530,17 @@ static int run_batch(int argc, char ** argv) {
 }
 
 int main(int argc, char ** argv) {
+    // P100E_EAGER=1 (VRAM lock): CUDA_MODULE_LOADING=EAGER, every kernel's code loaded into each GPU when
+    // the CUDA context is created instead of on its first launch (CUDA 12's default LAZY). Must be set before the first
+    // CUDA call; an existing CUDA_MODULE_LOADING wins. Off by default: measured on the 27B server it takes 318 MiB more
+    // per GPU than LAZY + the startup warm-up (which loads the kernels that are actually used),
+    if (!getenv("CUDA_MODULE_LOADING") && getenv("P100E_EAGER") && atoi(getenv("P100E_EAGER")) != 0) {
+#ifdef _WIN32
+        _putenv_s("CUDA_MODULE_LOADING", "EAGER");
+#else
+        setenv("CUDA_MODULE_LOADING", "EAGER", 1);
+#endif
+    }
     for (int i = 1; i < argc; ++i)
         if (!strcmp(argv[i], "--net-nodes"))
             for (int j = 1; j < argc; ++j)
@@ -563,6 +574,8 @@ int main(int argc, char ** argv) {
     int kld_chunks = 0, kld_threads = 0;
     int ubatch = 0, bench_real_max = INT_MAX;
     std::vector<int> bench_depths, forced;
+    std::vector<int> verify_rows;   // --verify-bench T1,T2,..
+    int verify_reps = 20;           // --verify-reps N
     bool load_mtp = false;   // --load-mtp: load the nextn block + draft buffers without MTP decoding (memory checks)
     std::string ab_spec;     // --ab
     int ab_reps = 3;         // --ab-reps
@@ -635,6 +648,8 @@ int main(int argc, char ** argv) {
         else if (!strcmp(argv[i], "--kld-threads") && i + 1 < argc) kld_threads = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--ubatch") && i + 1 < argc) ubatch = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--bench-depth") && i + 1 < argc) bench_depths = parse_list(argv[++i]);
+        else if (!strcmp(argv[i], "--verify-bench") && i + 1 < argc) verify_rows = parse_list(argv[++i]);
+        else if (!strcmp(argv[i], "--verify-reps") && i + 1 < argc) verify_reps = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--bench-real-max") && i + 1 < argc) bench_real_max = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--force") && i + 1 < argc) forced = parse_list(argv[++i]);
         else if (!strcmp(argv[i], "--sessions") && i + 1 < argc) { sessions = parse_list(argv[++i]); sessions_mode = true; }
@@ -924,6 +939,96 @@ int main(int argc, char ** argv) {
                    (unsigned long long) mt->prefill_saturations());
             return 0;
         }
+        if (!verify_rows.empty()) {
+            if (!mt) throw std::runtime_error("--verify-bench needs --devices");
+            if (toks.empty()) throw std::runtime_error("--verify-bench needs a prompt (--tokens / --tokens-file)");
+            if (bench_depths.empty()) bench_depths.push_back(0);
+            mt->enable_rollback(tp_model::MAX_ROWS);
+            const size_t V = (size_t) mt->vocab();
+            using vclk = std::chrono::steady_clock;
+            auto vstep = [&](const std::vector<int32_t> & t, bool logits, std::vector<float> * L) {
+                std::vector<tp_model::seq_rows> b = {{mt->seq_active(), t}};
+                std::vector<int> lr;
+                if (logits) for (int i = 0; i < (int) t.size(); ++i) lr.push_back(i);
+                return mt->forward_batch_ids(b, t.size() > 1, logits ? &lr : nullptr, L);
+            };
+            size_t src = 0;
+            auto ytok = [&](int T) {
+                std::vector<int32_t> y(T);
+                for (auto & t : y) t = toks[src++ % toks.size()];
+                return y;
+            };
+            printf("load %.2f s, prompt %zu tokens, ubatch %d\n", std::chrono::duration<double>(t1 - t0).count(), toks.size(),
+                   mt->max_batch());
+            int bad_all = 0;
+            for (int D : bench_depths) {
+                auto setup = [&](bool quiet) {
+                    mt->reset();
+                    const auto tp0 = vclk::now();
+                    mt->forward_n(toks, 1, false);
+                    if (D > mt->n_past()) mt->bench_fill_kv(D);
+                    if (!quiet) printf("depth %d: context %d (prompt %.1f s)\n", D, mt->n_past(),
+                                       std::chrono::duration<double>(vclk::now() - tp0).count());
+                };
+                constexpr int NTR = 16;
+                std::vector<int32_t> z(NTR);
+                for (int i = 0; i < NTR; ++i) z[i] = toks[(size_t) (i * 7 + 3) % toks.size()];
+                setup(false);
+                std::vector<float> ref((size_t) NTR * V), L;
+                for (int i = 0; i < NTR; ++i) {
+                    vstep({z[i]}, true, &L);
+                    memcpy(ref.data() + (size_t) i * V, L.data(), (size_t) V * 4);
+                }
+                for (int T : verify_rows) {
+                    if (T < 1 || T > tp_model::MAX_ROWS) throw std::runtime_error("--verify-bench: T must be 1..8");
+                    if (T == 1) continue;
+                    setup(true);
+                    int bad = 0;
+                    for (int i0 = 0; i0 < NTR; i0 += T) {
+                        const int n = std::min(T, NTR - i0);
+                        vstep(std::vector<int32_t>(z.begin() + i0, z.begin() + i0 + n), true, &L);
+                        for (int j = 0; j < n; ++j)
+                            if (memcmp(L.data() + (size_t) j * V, ref.data() + (size_t) (i0 + j) * V, (size_t) V * 4)) ++bad;
+                    }
+                    bad_all += bad;
+                    printf("VCHECK depth %d T=%d: %d trace rows in %d-row steps vs plain T = 1 steps: %d differ\n", D, T, NTR,
+                           T, bad);
+                }
+                setup(true);
+                for (int T : verify_rows) {
+                    if (T == 1) continue;
+                    const std::vector<int32_t> y = ytok(T);
+                    std::vector<float> LT, L1;
+                    vstep(y, true, &LT);
+                    const int k = (T + 1) / 2;
+                    mt->rollback(T, k);
+                    int bad = 0;
+                    for (int j = k; j < T; ++j) {
+                        vstep({y[j]}, true, &L1);
+                        if (memcmp(L1.data(), LT.data() + (size_t) j * V, (size_t) V * 4)) ++bad;
+                    }
+                    bad_all += bad;
+                    printf("VCHECK depth %d T=%d: rollback to %d, rows %d..%d vs T = 1 steps: %d differ\n", D, T, k, k, T - 1, bad);
+                }
+                setup(true);
+                for (int T : verify_rows) {
+                    for (int w = 0; w < 3; ++w) vstep(ytok(T), false, nullptr);
+                    std::vector<double> ms;
+                    for (int r = 0; r < verify_reps; ++r) {
+                        const std::vector<int32_t> y = ytok(T);
+                        const auto a = vclk::now();
+                        vstep(y, false, nullptr);
+                        ms.push_back(std::chrono::duration<double, std::milli>(vclk::now() - a).count());
+                    }
+                    std::sort(ms.begin(), ms.end());
+                    printf("VERIFY depth %d T=%d: median %.2f ms, min %.2f, max %.2f (%d reps, context %d)\n", D, T,
+                           ms[ms.size() / 2], ms.front(), ms.back(), verify_reps, mt->n_past());
+                }
+                fflush(stdout);
+            }
+            printf("VCHECK total: %d rows differ\n", bad_all);
+            return bad_all ? 1 : 0;
+        }
         if (!ab_spec.empty()) {
             if (!mt) throw std::runtime_error("--ab needs --devices");
             const std::vector<ab_arm> arms = parse_arms(ab_spec);
@@ -1161,7 +1266,7 @@ int main(int argc, char ** argv) {
             printf("load %.2f s\n", std::chrono::duration<double>(t1 - t0).count());
             if (bench_pp > 0 || bench_tg > 0) {
                 // --bench: untimed warm-up of the main model (prompt + decode steps), the first pass also one short MTP
-                // generation at the largest k (draft / verify graph captures); then every run starts from reset() as before
+                // generation at the largest k (draft / verify graph captures); then every run starts from reset()
                 const int kw = *std::max_element(mtp_k.begin(), mtp_k.end());
                 bench_warmup("BENCH", 0, [&](int i) {
                     mt->reset();

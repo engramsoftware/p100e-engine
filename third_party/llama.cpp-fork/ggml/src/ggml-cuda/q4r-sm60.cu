@@ -2,7 +2,7 @@
 //
 // block_q4_0 is 18 bytes, so its 16 quant bytes are never 4-byte aligned in a useful way: MMVQ reads them
 // with 16-bit loads, and even the aligned-load kernel in mmvq-f16-sm60.cu has to realign every int with a
-// funnel shift.  Standalone microbenchmark on P100 (p100/q4dec/q4dec-bench.cu), us per call, 4 rows/block:
+// funnel shift.  Standalone microbenchmark on P100, us per call, 4 rows/block:
 //     shape (rows x K)   MMVQ q8_1   18-byte half2 kernel   repacked   pure read of the same bytes
 //     4096  x 4096         29.93          25.74             23.15          20.59
 //     12288 x 4096         73.40          65.78             57.63          51.67

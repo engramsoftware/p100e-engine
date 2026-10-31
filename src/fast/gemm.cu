@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdio>
+#include <cstdlib>
 #include <mutex>
 #include <stdexcept>
 #include <string>
@@ -660,6 +661,8 @@ __global__ void __launch_bounds__(256, 1) fold_seg_kernel(const seg_tab tab, con
 // build runs `fold_bankfix.py --check` before this file compiles (a header built from another kernel text fails the
 // build), so a stale binary cannot ship.
 #include "fast/gemm_sass_fold8.h"
+// fold_seg_kernel<8, true> (the out16 launches: attn_output / ssm_out / ffn_down), built the same way
+#include "fast/gemm_sass_fold8o16.h"
 
 namespace {
 
@@ -691,7 +694,12 @@ __device__ __forceinline__ void q4k_scale_min(const int j, const uint4 hd, float
     m1 = dmin * m;
 }
 
-template <int JN, bool OUT16>
+// Q4R (P100E_PF_FUSEDQ4R): the same kernel on q4r (Q4_0) rows instead: row stride 18 * K / 32 bytes
+// (K % 128 == 0, so 8-byte aligned), qs plane [16 bytes per 32-value block, byte i = value i | value i + 16 << 4: the
+// q4kr qs order, so the A slots read the same bytes] then the d plane (one half per block). Values are q4r_direct_k's
+// expression d * q + (-8 * d) (dequantize_block_q4_0), so the halves, and with them every output, are bit-identical to
+// packed_to_f16 (direct) + fold_seg_kernel.
+template <int JN, bool OUT16, bool Q4R = false>
 __global__ void __launch_bounds__(256, 1) fold_seg_q4k_kernel(const seg_tab tab, const half * __restrict__ X,
                                                               const int64_t ldx, const float * __restrict__ cs,
                                                               const int N, const int K, const int raster,
@@ -729,8 +737,8 @@ __global__ void __launch_bounds__(256, 1) fold_seg_q4k_kernel(const seg_tab tab,
     }
     const int m0 = (bt - tb) * BM;
     const int n0 = bn * BNJ;
-    const int nb = K >> 8;
-    const int64_t rbq = (int64_t) 144 * nb;
+    const int nb = Q4R ? K >> 5 : K >> 8;                       // q4r: 32-value blocks, q4kr: 256-value super-blocks
+    const int64_t rbq = Q4R ? (int64_t) 18 * nb : (int64_t) 144 * nb;
 
     float acc[8][JN];
     half2 h[8][JN];
@@ -745,6 +753,7 @@ __global__ void __launch_bounds__(256, 1) fold_seg_q4k_kernel(const seg_tab tab,
 
     const uint2 * pq[2];   // qs of the row: tile it at pq[i][2 * it] (16 bytes per group, 8 per slot)
     const uint4 * ph[2];   // header plane of the row: super-block sb at ph[i][sb]
+    const half * pd[2];    // Q4R: the d plane of the row, block it at pd[i][it]
     bool va[2];
     int soa[2], nsh[2];
 #pragma unroll
@@ -754,6 +763,7 @@ __global__ void __launch_bounds__(256, 1) fold_seg_q4k_kernel(const seg_tab tab,
         const char * xr = W + (va[i] ? m0 + r : 0) * rbq;
         pq[i] = (const uint2 *) (xr + 8 * (c & 1));
         ph[i] = (const uint4 *) (xr + 128 * nb);
+        pd[i] = (const half *) (xr + 16 * nb);
         nsh[i] = 4 * (c >> 1);
         soa[i] = (c * 4) * BM + (r ^ (c << 3));
     }
@@ -770,6 +780,7 @@ __global__ void __launch_bounds__(256, 1) fold_seg_q4k_kernel(const seg_tab tab,
 
     uint2 rq[2] = {make_uint2(0, 0), make_uint2(0, 0)};
     uint4 rh[2] = {make_uint4(0, 0, 0, 0), make_uint4(0, 0, 0, 0)};
+    half rd[2] = {__ushort_as_half(0), __ushort_as_half(0)};   // Q4R: d of the loaded block
     int gq = 0;   // group (it & 7) of the loaded tile
     uint4 rb[NLB];
 #pragma unroll
@@ -780,7 +791,8 @@ __global__ void __launch_bounds__(256, 1) fold_seg_q4k_kernel(const seg_tab tab,
         for (int i = 0; i < 2; i++) {
             if (va[i]) {
                 rq[i] = pq[i][2 * it];
-                if (gq == 0) rh[i] = ph[i][it >> 3];
+                if constexpr (Q4R) rd[i] = pd[i][it];
+                else if (gq == 0) rh[i] = ph[i][it >> 3];
             }
         }
 #pragma unroll
@@ -790,7 +802,12 @@ __global__ void __launch_bounds__(256, 1) fold_seg_q4k_kernel(const seg_tab tab,
 #pragma unroll
         for (int i = 0; i < 2; i++) {
             float d1, m1;
-            q4k_scale_min(gq, rh[i], d1, m1);
+            if constexpr (Q4R) {
+                d1 = __half2float(rd[i]);   // q4r_direct_k: d, dm = -8 * d
+                m1 = -8 * d1;
+            } else {
+                q4k_scale_min(gq, rh[i], d1, m1);
+            }
             const uint32_t qw[2] = {rq[i].x >> nsh[i], rq[i].y >> nsh[i]};
             uint32_t o[4];
 #pragma unroll
@@ -800,8 +817,14 @@ __global__ void __launch_bounds__(256, 1) fold_seg_q4k_kernel(const seg_tab tab,
                 // so kq_direct_k's expression gives the same bits
                 const float qlo = __int_as_float(0x4B000000 | (w & 0xF)) - 8388608.0f;
                 const float qhi = __int_as_float(0x4B000000 | ((w >> 8) & 0xF)) - 8388608.0f;
-                const half lo = ggml_cuda_cast<half>(d1 * qlo - m1);          // kq_direct_k's expression
-                const half hi = ggml_cuda_cast<half>(d1 * qhi - m1);
+                half lo, hi;
+                if constexpr (Q4R) {
+                    lo = ggml_cuda_cast<half>(d1 * qlo + m1);   // q4r_direct_k's expression: d * q + dm
+                    hi = ggml_cuda_cast<half>(d1 * qhi + m1);
+                } else {
+                    lo = ggml_cuda_cast<half>(d1 * qlo - m1);   // kq_direct_k's expression
+                    hi = ggml_cuda_cast<half>(d1 * qhi - m1);
+                }
                 o[p] = (uint32_t) __half_as_ushort(lo) | ((uint32_t) __half_as_ushort(hi) << 16);
             }
             if (!va[i]) o[0] = o[1] = o[2] = o[3] = 0;   // fold_seg_kernel's A regs of a missing row stay 0
@@ -1143,29 +1166,41 @@ static constexpr bool same_sizes(const unsigned * a, const unsigned * b, int n) 
 }
 
 // the bank-fixed cubin's kernel for the current device: loaded once per device, only on cc 6.0 (it is an sm_60
-// image); nullptr elsewhere or if loading fails (then the compiled kernel runs)
-static CUfunction sass_fold8(int variant) {
+// image); nullptr elsewhere or if loading fails (then the compiled kernel runs). out16: fold_seg_kernel<8, true>.
+static CUfunction sass_fold8(int variant, bool out16) {
     static std::mutex mu;
-    static int state[64][3] = {};   // 0 not tried, 1 loaded, -1 unavailable
-    static CUfunction fn[64][3] = {};
+    static int state[64][2][3] = {};   // 0 not tried, 1 loaded, -1 unavailable
+    static CUfunction fn[64][2][3] = {};
     int dev = 0;
     if (variant < 0 || variant > 2 || cudaGetDevice(&dev) != cudaSuccess || dev < 0 || dev >= 64) return nullptr;
     std::lock_guard<std::mutex> lk(mu);
-    int & st = state[dev][variant];
+    int & st = state[dev][out16][variant];
     if (st == 0) {
         st = -1;
         cudaDeviceProp p;
         if (cudaGetDeviceProperties(&p, dev) == cudaSuccess && p.major == 6 && p.minor == 0) {
             cudaFree(nullptr);   // the device's primary context is current on this thread
             CUmodule m;
-            if (cuModuleLoadData(&m, gemm_sass_fold8[variant]) == CUDA_SUCCESS &&
-                cuModuleGetFunction(&fn[dev][variant], m, gemm_sass_fold8_name) == CUDA_SUCCESS)
+            const unsigned char * img = out16 ? gemm_sass_fold8o16[variant] : gemm_sass_fold8[variant];
+            const char * name = out16 ? gemm_sass_fold8o16_name : gemm_sass_fold8_name;
+            if (cuModuleLoadData(&m, img) == CUDA_SUCCESS && cuModuleGetFunction(&fn[dev][out16][variant], m, name) == CUDA_SUCCESS)
                 st = 1;
             else
-                fprintf(stderr, "fast::fold_gemm: bank-fixed SASS unavailable on device %d, using the compiled kernel\n", dev);
+                fprintf(stderr, "fast::fold_gemm: bank-fixed SASS%s unavailable on device %d, using the compiled kernel\n",
+                        out16 ? " (out16)" : "", dev);
         }
     }
-    return st > 0 ? fn[dev][variant] : nullptr;
+    return st > 0 ? fn[dev][out16][variant] : nullptr;
+}
+
+// P100E_PF_SASS16: 1 (default) the out16 launches also take the bank-fixed cubin
+// (gemm_sass_fold8o16.h) whenever fold_opts::sass picks one; 0 they keep the compiled kernel. Same bits either way.
+static bool sass16_on() {
+    static const bool on = [] {
+        const char * e = getenv("P100E_PF_SASS16");
+        return !(e && e[0] == '0' && e[1] == 0);
+    }();
+    return on;
 }
 
 void fold_gemm(const fold_seg * segs, int nseg, const half * x16, int64_t ldx, const float * cs, int T, int K,
@@ -1186,6 +1221,24 @@ void fold_gemm(const fold_seg * segs, int nseg, const half * x16, int64_t ldx, c
     }
     tab.nseg = nseg;
     const int ra = o.raster;
+    if (o.q4r) {   // fused dequant on q4r (Q4_0) rows (fold_seg_q4k_kernel<.., Q4R>); same bits as unpack + fold
+        if (o.q4k) throw std::runtime_error("fast::fold_gemm: q4k and q4r in one launch");
+        if (K % 128) throw std::runtime_error("fast::fold_gemm: q4r needs K % 128 == 0");
+        for (int i = 0; i < nseg; i++)
+            if ((uintptr_t) segs[i].w % 8) throw std::runtime_error("fast::fold_gemm: q4r rows need 8-byte alignment");
+        auto goq = [&](auto out16) {
+            constexpr bool O16 = decltype(out16)::value;
+            if (T <= 16)
+                fold_seg_q4k_kernel<1, O16, true><<<dim3(tiles, (T + 15) / 16), 256, 0, s>>>(tab, x16, ldx, cs, T, K, ra, o.sat);
+            else if (T <= 64)
+                fold_seg_q4k_kernel<2, O16, true><<<dim3(tiles, (T + 31) / 32), 256, 0, s>>>(tab, x16, ldx, cs, T, K, ra, o.sat);
+            else
+                fold_seg_q4k_kernel<8, O16, true><<<dim3(tiles, (T + 127) / 128), 256, 0, s>>>(tab, x16, ldx, cs, T, K, ra, o.sat);
+        };
+        if (o.out16) goq(std::true_type()); else goq(std::false_type());
+        ck(cudaGetLastError(), "fold_gemm q4r");
+        return;
+    }
     if (o.q4k) {   // fused dequant: segs[i].w are q4kr rows (fold_seg_q4k_kernel); same bits as unpack + fold
         if (K % 256) throw std::runtime_error("fast::fold_gemm: q4k needs K % 256 == 0");
         auto goq = [&](auto out16) {
@@ -1201,8 +1254,8 @@ void fold_gemm(const fold_seg * segs, int nseg, const half * x16, int64_t ldx, c
         ck(cudaGetLastError(), "fold_gemm q4k");
         return;
     }
-    if (o.sass > 0 && !o.out16 && T > 64) {   // the bank-fixed SASS of fold_seg_kernel<8, false> (same bits)
-        if (CUfunction f = sass_fold8(o.sass - 1)) {
+    if (o.sass > 0 && T > 64 && (!o.out16 || sass16_on())) {   // bank-fixed SASS of fold_seg_kernel<8, OUT16> (same bits)
+        if (CUfunction f = sass_fold8(o.sass - 1, o.out16)) {
             const half * X = x16;
             int64_t ldx_ = ldx;
             int N = T, K_ = K, raster = ra;
@@ -1214,6 +1267,9 @@ void fold_gemm(const fold_seg * segs, int nseg, const half * x16, int64_t ldx, c
             static_assert(sizeof asz / sizeof asz[0] == gemm_sass_fold8_nparam &&
                               same_sizes(asz, gemm_sass_fold8_param_size, gemm_sass_fold8_nparam),
                           "fold_gemm's SASS launch arguments differ from the cubin's parameters: rerun fold_bankfix.py");
+            static_assert(sizeof asz / sizeof asz[0] == gemm_sass_fold8o16_nparam &&
+                              same_sizes(asz, gemm_sass_fold8o16_param_size, gemm_sass_fold8o16_nparam),
+                          "fold_gemm's SASS launch arguments differ from the out16 cubin's parameters: rerun fold_bankfix.py");
             const CUresult r = cuLaunchKernel(f, (unsigned) tiles, (unsigned) ((T + 127) / 128), 1, 256, 1, 1, 0,
                                               (CUstream) s, args, nullptr);
             if (r != CUDA_SUCCESS) throw std::runtime_error("fast::fold_gemm: cuLaunchKernel failed for the SASS kernel");

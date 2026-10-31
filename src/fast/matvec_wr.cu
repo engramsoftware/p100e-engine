@@ -21,6 +21,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include "matvec_dec.cuh"
+#include "matvec_dec_q4r.cuh"
 
 namespace p100e::fast {
 
@@ -470,6 +471,7 @@ static bool fused_layout(int layout, const char * vx, const float * x, const hal
     }
     switch (layout) {
         case LAYOUT_Q4KR: return fused_t<dec_q4kr<0>>(vx, x, aq, ads, y, ngroups, nrows, row_bytes, variant, s);
+        case LAYOUT_Q4R:  return ngroups % 8 == 0 ? fused_t<dec_q4r<0>>(vx, x, aq, ads, y, ngroups, nrows, row_bytes, variant, s) : false;
         case LAYOUT_Q3R:  return fused_t<dec_q3r<0> >(vx, x, aq, ads, y, ngroups, nrows, row_bytes, variant, s);
         case LAYOUT_Q5KR: return fused_t<dec_q5kr<0>>(vx, x, aq, ads, y, ngroups, nrows, row_bytes, variant, s);
         case LAYOUT_Q6R2:

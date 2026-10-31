@@ -1,4 +1,4 @@
-// p100e-server sampler: llama.cpp's common_sampler (fork common/sampling.cpp @ 98ab7e5) on host logit rows.
+// p100e-server sampler: llama.cpp's common_sampler (fork common/sampling.cpp) on host logit rows.
 //
 // common_sampler reads logits from a llama_context (llama_get_logits_ith); p100e has none, so this is a port of the
 // same object with set_logits() taking a float row: the same chain built from the same llama_sampler_* objects (logit

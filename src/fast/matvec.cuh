@@ -25,9 +25,16 @@ enum layout_t : int {
     LAYOUT_IQ3XXSR = 15, // IQ3_XXS [qs plane 64B/sb][signs+scale plane 32B/sb][d plane 2B/sb]
     LAYOUT_IQ3SR = 16,   // IQ3_S   [qs 64][signs 32][qh 8][scales 4][d 2] planes (matvec_iq3r.cu)
     LAYOUT_Q10 = 17,     // Q1_0    untouched GGUF 18-byte blocks, a16 GEMV with a 256-entry sign table (matvec_q10.cu)
+    LAYOUT_Q8N = 19,     // Q8_0 narrow rows (n_in % 256 != 0) as [qs][d] planes: Flash-Next hc up only (fn_hc_kernels.cuh q8n, fn_model::gemm_pk)
     LAYOUT_Q20 = 18,     // Q2_0    untouched GGUF 18-byte blocks (64 weights), a16 GEMV with a 256-entry code table (matvec_q20.cu)
     LAYOUT_Q2KR = 9,   // Q2_K  [qs plane: A,B u32 per group in the a16 slot order][header plane: scales[16], d, dmin per sb]
+    LAYOUT_IQ4NL = 20,   // IQ4_NL  untouched GGUF 18-byte blocks (32 weights), a16 GEMV with a 256-entry byte table (matvec_iq4nl.cu);
+                         // only n_in % 256 != 0 by default (the Flash-Next 3-bit file's ffn_down experts, n_in 640)
 };
+
+// true when pack_weight gives IQ4_NL rows of this n_in the iq4nl layout (P100E_MV_IQ4NL: unset = only n_in % 256 != 0,
+// the shapes that had no fast kernel; 1 = every n_in % 32 == 0; 0 = never)
+bool iq4nl_fast(int64_t n_in);
 
 struct packed_weight {
     uint32_t type = 0;      // ggml_type
@@ -58,6 +65,10 @@ bool has_fast_path(uint32_t ggml_type);
 // Q6_K takes a padded stride (pack_row_stride), any other type with one is refused (bytes 0).
 packed_weight pack_weight(uint32_t type, void * d_raw, int64_t n_in, int64_t n_out, cudaStream_t s, size_t stride = 0);
 
+// q6x (P100E_Q6_REPACK, matvec_dec_q6x.cuh): in place, the ql + qh bits of every group of a q6r3 weight permuted to the
+// q6x order (to_x) or back. Same bytes, same size; the GEMVs then decode it while mv_tune.q6x is on (bench hook).
+bool q6x_repack(void * d, int64_t nrows, int64_t n_in, size_t row_bytes, bool to_x, cudaStream_t s);
+
 // scratch (device) needed by matvec for T <= 8 columns of n_in
 size_t matvec_scratch_bytes(int64_t n_in, int T);
 
@@ -69,7 +80,7 @@ size_t matvec_scratch_bytes(int64_t n_in, int T);
 void matvec(const packed_weight & w, const float * x, float * y, int T, void * scratch, cudaStream_t s);
 
 // re-read P100E_MVWRP_Q3 / _Q4 / _Q5 / _Q6 (the inline-PTX T = 1 warp-rows kernels, matvec_wrx.cu); true when a level
-// changed (kernels captured in CUDA graphs before then still run the old choice)
+// changed (kernels captured in CUDA graphs before then still run the choice made at capture)
 bool wrx_reload_env();
 
 // name of the kernel family matvec() will use for w (for reports)
@@ -98,5 +109,8 @@ bool matvec_pair_t1(const packed_weight & a, const void * qbuf, float * ya, cons
                     float * yb, cudaStream_t s);
 void matvec_prequantized_parts(const packed_weight & w, const float * x, const void * qbuf, const mv_out * parts, int nparts,
                                int T, cudaStream_t s);
+// Fused ffn_gate|ffn_up -> SiLU(gate)*up -> a16 quantize directly into qbuf_out (bit-identical to matvec + ew_quant).
+// w = concatenated gate|up (n_out = 2*FFl), qbuf_in != qbuf_out. Returns false if unsupported (caller runs separate path).
+bool matvec_ffn_gu_a16(const packed_weight & w, const void * qbuf_in, void * qbuf_out, int T, cudaStream_t s);
 
 } // namespace p100e::fast

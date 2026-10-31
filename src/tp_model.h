@@ -6,7 +6,7 @@
 // Rank counts: 1, 2 and 4 GPUs split every dimension of Qwen3.8-27B evenly (4: 6 q heads + 1 KV
 // head, 4 of 16 delta-net k heads, FFN 4352, vocab 62080 per GPU). R > 2: every rank reads all R partials (event path:
 // one copy per peer; P2P path: one flag word per sender) and adds them in rank order, so the replicas stay identical;
-// R <= 2 runs the same kernels and launches as before.
+// R <= 2 runs the same kernels and launches.
 // Uneven shares (src/tp_split.h): every rank holds whole units of each dimension (KV-head groups,
 // delta-net k-head groups, 256-row FFN / vocab blocks) from one per-rank range table (split()), so 3 GPUs work (27B
 // with equal weights: KV heads 2/1/1, k heads 4/8/4, FFN 23/20/25 x 256 rows, vocab 400/235/335 x 256 rows: the
@@ -38,7 +38,7 @@
 #include "gguf.h"
 #include "lend_gate.h"
 #include "net_link.h"
-#include "pdl/pdl_link.h"   // net_transport
+#include "pdl/pdl_link.h"   // net_transport: tcp (net_link) or pdl, picked by P100E_NET
 #include "tp_split.h"
 
 #include <cublas_v2.h>
@@ -101,7 +101,7 @@ struct layer_plan {
 
 struct rank_state {
     int dev = 0;
-    // this rank's share of the split dimensions (tp_model::split(): the ranges; equal shares = the old dim / R)
+    // this rank's share of the split dimensions (tp_model::split(): the ranges; equal shares = dim / R)
     int Hl = 0, HKVl = 0;                     // attention q heads, KV heads
     int HKl = 0, HVl = 0, Cl = 0;             // delta-net k heads, v heads, conv channels (2 HKl DK + HVl DV)
     int FFl = 0;                              // FFN rows
@@ -190,6 +190,8 @@ public:
         // both nodes' free VRAM (the byte plan is printed; a node that does not fit is refused).
         int pipe_layers = 0;
         int pipe_total = 0;               // --pipe-split a,b: a + b, must equal the model's layer count (0 = not given)
+        bool tail_only = false;           // tp_train on cached residuals: only the last 2 layers + the head are loaded
+        int first_layer = 0;              // tp_deep on cached residuals: layers [first_layer, L) + the head are loaded
     };
     // kv_type: attention KV cache type of the fast path (fast::KV_Q8_0 default / KV_F16 / KV_Q4_0). max_batch = the ubatch:
     // longer prompts run as consecutive forwards of <= max_batch tokens (forward_n). One sequence, pool = n_ctx positions.
@@ -254,6 +256,7 @@ public:
     // which every caller that reads, frees or reuses dst must call first. One pending save per model.
     void state_save_async(int id, const std::vector<char *> & dst);
     void state_save_join();
+    void ck_stage_alloc(rank_state & S);   // ck_stage + its stream / events (reserve_ckpt_stage or the first save)
     void state_load(int id, const std::vector<const char *> & src);
     void state_zero(int id);
     // disk (persistence across restarts): the sequence (tokens, KV pages incl. the MTP block, delta-net state; resident or
@@ -265,6 +268,20 @@ public:
     // its range table into that field: a file from another split is refused), state / page bytes.
     void seq_write(int id, FILE * f);
     int seq_read(FILE * f);
+    // disk tier of the prompt cache (server/engine_tp.cpp): an offloaded sequence's seq_write bytes
+    // without a copy - head (magic, fingerprint, header, tokens) then each rank's pinned host copy host[r] (bytes[r]),
+    // byte-identical to seq_write. The sequence is freed; its host copy leaves host_bytes and belongs to the caller
+    // (free_host_copy, from any thread). Throws (nothing changed) for a resident sequence or one with images.
+    struct host_copy {
+        std::vector<char> head;
+        std::vector<char *> host;
+        std::vector<size_t> bytes;
+    };
+    host_copy seq_detach_host(int id);
+    static void free_host_copy(host_copy & c);
+    size_t seq_file_bytes(int id) const;        // bytes seq_write(id) writes
+    size_t seq_read_host_bytes(int id) const;   // pinned host bytes seq_read of that file allocates (budget)
+    std::vector<uint64_t> seq_fingerprint() const { return fp_; }   // the model / KV layout identity of seq files
     // numerics identity: NUMERICS_VERSION, max_batch, every GPU's compute capability, the CUDA runtime and
     // cuBLAS versions, and the P100E_* environment switches that can change numerics (all of them except the ones listed
     // in tp_model.cu as numerics-neutral: debug output, budgets, cache policy, stream priorities, graphs ...). A session
@@ -304,6 +321,13 @@ public:
     void rollback_batch(const std::vector<rb_req> & list);
     int n_snap() const { return n_snap_; }
     void prefill_setup();                // allocate the prefill pipeline now (memory planning before alloc_pool(-1))
+    void reserve_ckpt_stage();           // allocate state_save_async's device staging now (VRAM lock: nothing lazy)
+    // after a warm-up (VRAM lock): the KV pool and every delta-net state / snapshot slot back to zeros (as at load) and the
+    // f16 prefill wire back on if a warm-up prompt saturated it, so the first real request sees the state a fresh load had
+    void scrub_after_warmup();
+    // one line per GPU: the engine's big buffers (MiB), the rest (weights, CUDA context, kernels, graphs) and free now
+    std::vector<std::string> vram_budget() const;
+    int n_graphs() const;                // captured step graphs (main model)
     std::vector<float> forward(const std::vector<int32_t> & tokens);
     // forward returning logits of the last n_logits rows ([n_logits][VOCAB], n_logits <= 8). keep_states: also
     // save the recurrent (conv/ssm) state after every token but the last, so rollback() can drop trailing tokens.
@@ -313,6 +337,26 @@ public:
     std::vector<float> forward_n(const std::vector<int32_t> & tokens, int n_logits, bool keep_states = false);
     // forward_n's chunk sizes for a T-token prompt (one chunk when T <= max_batch)
     std::vector<int> ubatch_chunks(int T, int n_logits = 1) const;
+    // P100E_PF_GEMM_ROWS=N (big-batch prefill, default off; buffers sized at load by max(N, P100E_PF_GEMM_CAP)): runs
+    // the given ubatch chunks `subs` of `tokens` (in order, sum = tokens.size()) with the same numerics as one forward_n
+    // per chunk, but consecutive chunks of >= 64 rows share one prefill forward of up to N rows: the weight GEMMs (and
+    // the per-forward f16 weight unpack) run over all of its rows, attention and the delta-net scan step per chunk
+    // (bit-identical logits / KV / state to one forward per chunk). after(p0, h_row0, chunk) runs after the forward
+    // holding a chunk, once per chunk in order: its rows are hn rows [h_row0, h_row0 + chunk.size()) then (the MTP
+    // catch-up). Logits of the last row. forward_n's ubatch loop runs through it.
+    using sub_fn = std::function<void(int p0, int h_row0, const std::vector<int32_t> & chunk)>;
+    // snaps (P100E_PF_CUT_FUSE): the active sequence's delta-net state at absolute position pos, written
+    // into dst[rank] (pinned, state_bytes() each, state_save's [conv | ssm] layout) while the call runs: pos must be a
+    // chunk boundary of subs. At the end of a forward it is state_save after it; at a step boundary inside a grouped
+    // forward, forward_prefill copies each layer's state between the two steps' scans (one forward instead of a forward
+    // per checkpoint segment). done is set for every snapshot taken (dst valid once the call returned).
+    // P100E_PF_GROUP_MIN / P100E_PF_SHORT_DECODE: see tp_model.cu (forward_subs).
+    struct state_snap { int pos = 0; std::vector<char *> dst; bool done = false; };
+    std::vector<float> forward_subs(const std::vector<int32_t> & tokens, const std::vector<int> & subs, int n_logits = 1,
+                                    const sub_fn & after = nullptr, std::vector<state_snap> * snaps = nullptr);
+    // rows per prefill call worth feeding (the server's prompt step): P100E_PF_GEMM_ROWS when on, else max_batch
+    int prefill_call_rows() const;
+    int buffer_rows() const { return cap_rows_; }   // rows of the activation buffers (>= max_batch)
     // same forward (never the prefill pipeline), but returns the greedy token (argmax, first index on ties) of each of the
     // last n_rows rows, computed on the GPUs: no logits copy, no host argmax (the MTP verify)
     std::vector<int32_t> forward_ids(const std::vector<int32_t> & tokens, int n_rows, bool keep_states = false);
@@ -443,6 +487,9 @@ public:
 
 private:
     friend class tp_mtp;
+    friend class tp_train;
+    friend class tp_deep;
+    bool train_cut_ = false;                   // tp_train: le_ cut short, S.x stays on the GPUs (no pipe link, no head)
     void init(const std::string & path, const std::vector<int> & devices, const opts & o);
     // ---- sequences ----
     struct seq_t {
@@ -484,6 +531,7 @@ private:
     void restore_impl(int id, int np, bool state);   // offloaded -> resident: the first np saved pages (+ the state)
     void pages_out(int id, int r, int p0, int n, char * dst);   // rank r's resident pages p0.. -> host, async on S.s
     std::vector<uint64_t> fingerprint() const { return fp_; }   // model / KV layout identity of a sequence file
+    std::vector<char> seq_head(int id) const;   // a sequence file's head (seq_write, seq_detach_host)
     void identity_init();                      // fp_ / numerics_ (end of init: the weight pages are still cached)
     std::vector<uint64_t> fp_;
     uint64_t numerics_ = 0;
@@ -493,7 +541,7 @@ private:
     fast::gdn_multi gdn_desc(int r, int il, int T, int nseq, bool snap) const;
     void rollback_slots(const std::vector<std::pair<int, int>> & sl);   // (state slot, snapshot slot) pairs
     // one decoder block on S.x (il == L_ is the MTP block); kv_only: just the K / V cache rows (attention layers)
-    void layer(int il, int p0, int T, bool keep_states, bool kv_only = false);
+    void layer(int il, int p0, int T, bool keep_states, bool kv_only = false, bool no_ffn = false);
     void embed(const std::vector<int32_t> & tokens);        // token_embd rows -> S.x
     // stage + upload the step descriptor of the active sequence: positions p0..p0+T-1, its page table for every row,
     // one delta-net sequence (rows 0..T-1, its slot, snapshots from slot 0)
@@ -530,7 +578,7 @@ private:
     // is taken by -0.0f, the exact identity of float addition. pre_k_ = 0 in one process.)
     const float * part_of(int r, int q) const { return q < pre_k_ ? pad_[r] : q == r0_ + r ? rk_[r].part : peer_from(r, q); }
     // ---- network tensor parallel ----
-    std::unique_ptr<net_transport> net_;       // P100E_NET=tcp (src/pdl/pdl_link.h)
+    std::unique_ptr<net_transport> net_;       // P100E_NET=tcp (default) | pdl (src/pdl/pdl_link.h, docs/PDL.md)
     int R_ = 1, r0_ = 0;                       // global rank count, global index of local rank 0
     std::vector<int> node_r0_, node_nr_;       // per node: its first global rank, its rank count
     char * net_tx_ = nullptr, * net_rx_ = nullptr;   // pinned staging: [local rank][slot] / [global rank][slot]
@@ -632,7 +680,9 @@ private:
     void norm_in(int r, const float * w, bool pending, int T);   // [x += partials], cur = rmsnorm(x) * w, aq = a16(cur)
     // prefill pipeline (T > 8): token chunks on separate streams, tensor-parallel exchange of one chunk overlapping
     // the GEMMs of the others, weights unpacked to f16 ahead of use on a side stream (tp_model.cu)
-    std::vector<float> forward_prefill(const std::vector<int32_t> & tokens);
+    // subs: the mixer steps (attention / delta-net scan per sub-block; empty = one step of T rows)
+    std::vector<float> forward_prefill(const std::vector<int32_t> & tokens, const std::vector<int> & subs = {});
+    int pf_gemm_rows() const;                  // P100E_PF_GEMM_ROWS for this forward (0 = off), <= cap_rows_
     void pf_setup();                           // the prefill pipeline's buffers (lazy; prefill_setup() forces it)
     std::vector<float> forward_classic(const std::vector<int32_t> & tokens, int n_logits, bool keep_states,
                                        std::vector<int32_t> * ids = nullptr);
@@ -659,9 +709,20 @@ private:
     void launch_graph(const step_graph & G);
     void drop_graphs(bool keep_only = false);   // keep_only: just the keep_states graphs (snapshot pointers)
     void dbg_trace(const char * tag, int il, int T);   // P100E_PF_DEBUG: sync + hash of the main buffers per rank
+    // P100E_TRACE_LAYERS=<file> (docs/FLAGS.md, format at tp_model::trace_begin): the residual x of the last row of each
+    // forward after every layer's mixer and FFN, D2H copies queued in stream order; a null test when off
+    enum { TRC_PEROP = 0, TRC_FUSED = 1, TRC_PREFILL = 2 };   // the record's path field
+    int trc_mix(int il) const { return 2 * il + 1; }          // vector index: x after layer il's mixer allreduce
+    int trc_ffn(int il) const { return 2 * il + 2; }          // vector index: x after layer il (FFN allreduce included)
+    int trc_out() const { return 2 * L_ + 1; }                // vector index: the output norm's result
+    void trace_begin(int T, int n_past, int path);
+    void trace_vec(int r, int vec, const float * src, cudaStream_t st);   // one row of rank r, in order on stream st
+    void trace_end(int32_t last_tok, int32_t next_id);        // streams synced: one record to the file
+    int32_t trc_argmax(size_t row) const;                     // argmax of logits_h_ row
 
     gguf_file g_;
     int n_ctx_, max_batch_;
+    int cap_rows_ = 0;                         // rows of the per-forward buffers: max(max_batch, P100E_PF_GEMM_ROWS / _CAP)
     // M-RoPE (forward_mm): the per-sequence state is in seq_t (rope_delta, mmt, mm_broken);
     // mm_ = the rows of the forward being staged (forward_mm's chunk): token or embedding row + rotary position each
     void check_ok() const;                       // throws when the active sequence is mm_broken
@@ -704,7 +765,13 @@ private:
     bool concat_t_ = true;                     // P100E_CONCAT_T=0 / P100E_VERIFY_CAT=0: T > 1 fused steps run one in-projection launch per weight
     int ar_buf_ = 0, ar_cur_ = 0;              // allreduce double buffer: next / last written peer buffer
     size_t peer_stride_ = 0;                   // floats per peer buffer
+    float * ar_stage_ = nullptr;               // P100E_GRAPH_EVENT without peer access: pinned [2][R] partials, GPU->host->GPU
     float * logits_h_ = nullptr;               // pinned host logits (both GPUs' D2H copies run async, overlapped)
+    bool trc_on_ = false;                      // P100E_TRACE_LAYERS set (eager steps, no graphs)
+    bool trc_armed_ = false;                   // inside a traced forward
+    float * trc_h_ = nullptr;                  // pinned host vectors [local ranks][2 L + 2][E]
+    std::vector<char> trc_seen_;               // vectors queued by this forward (rank 0)
+    int trc_T_ = 0, trc_past_ = 0, trc_path_ = 0;
     int32_t * pos_h_ = nullptr;                // pinned host positions (= desc_h_ + DESC_POS)
     void * amax_h_ = nullptr;                  // pinned host argmax pairs [R][8]
     int * ar_status_h_ = nullptr;              // P2P allreduce: host-mapped status line per GPU ([R][16]; fast::p2p flag block)
@@ -716,7 +783,8 @@ private:
     bool pf_wire16_off_ = false;               // the f16 prefill wire saturated a partial once: f32 wire from then on
     bool pf_sat_last_ = false;                 // last_prefill_saturated()
     uint64_t pf_sat_total_ = 0;                // prefill_saturations()
-    float pf_wire_amax_ = -1.0f;               // last_prefill_wire_amax()
+    std::vector<state_snap> * pf_snaps_ = nullptr;   // forward_subs' snapshot requests while it runs (forward_prefill)
+    float pf_wire_amax_ = -1.0f;            // last_prefill_wire_amax()
     std::vector<size_t> mv_scratch_bytes_;
     int graph_maxt_ = 8;                       // P100E_GRAPH: fused steps with T <= this replay a CUDA graph (0 = eager)
     bool graph_failed_ = false;                // a capture failed: eager from then on

@@ -108,7 +108,7 @@ def test_queue_after_launch_failure(exe, gguf, port, log_dir):
         # A: ~40 steps x 40 ms; B and C queue behind it (the fake engine has one sequence)
         ta = threading.Thread(target=run, args=("A", {"prompt": "alpha", "n_predict": 40, "temperature": 0}, 60))
         tb = threading.Thread(target=run, args=("B", {"prompt": [999999999], "n_predict": 4, "temperature": 0}, 60))
-        # C's own deadline: A needs ~2 s; without the fix C waits until some other request ends (here: never)
+        # C's own deadline: A needs ~2 s; without deadline handling C would wait until some other request ends (here: never)
         tc = threading.Thread(target=run, args=("C", {"prompt": "beta", "n_predict": 4, "temperature": 0}, 15))
         ta.start()
         time.sleep(0.5)
@@ -277,9 +277,9 @@ def test_concurrent_cache(exe, gguf, port, log_dir):
 
 
 def test_decode_share(exe, gguf, port, log_dir):
-    """latency-fixes: while slot B prefills a long prompt (many ubatch chunks), slot A keeps decoding. A fake prompt
+    """while slot B prefills a long prompt (many ubatch chunks), slot A keeps decoding. A fake prompt
     chunk costs 100 ms and a decode step 5 ms (P100 ratio ~4.5 s / 25 ms, scaled down; Windows sleeps round 5 ms up
-    to ~15 ms), so decode share 0 (the old loop: one step per chunk) gives A one token per chunk; share 0.5 about 7.
+    to ~15 ms), so decode share 0 (the plain loop: one step per chunk) gives A one token per chunk; share 0.5 about 7.
     A's overall rate also counts its steps after B's prefill (fast in both runs), so the check asks for > 1.5x.
     Checks: A's rate rises, B's prompt takes <= ~2.2x longer, both outputs equal the same requests alone."""
     body_a = {"prompt": "alpha", "n_predict": 60, "temperature": 0, "cache_prompt": False, "id_slot": 1}

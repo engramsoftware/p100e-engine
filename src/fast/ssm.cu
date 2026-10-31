@@ -68,14 +68,22 @@ static __device__ __forceinline__ float silu(float v) { return v / (1.0f + expf(
 // ldx / lda / ldb: row strides of x, a and b (the MTP verify reads them straight from concatenated projection outputs);
 // y, decay and beta are written dense ([T][C], [T][Hv]).
 // MS: several sequences in one launch, block z = sequence i of ms (gdn_multi): its rows start at
-// row0, its conv state is slot `slot` of the pool, its snapshots start at slot snap0; T = its token count. Everything
+// row0, its conv state is slot `slot` of the pool or the pointer at conv_ptr[i], its snapshots start at slot
+// snap0 of ms.csnap or at conv_snap_ptr[i]; T = its token count. Everything
 // after the pointer setup is the single-sequence code: each sequence gets exactly the bits of its own call.
+// nseq: sequence count; 0 with nseq_dev = the device header (seqs[0][0] under GDN_NSEQ_CAP, grid z fixed so the
+// launch shape depends only on the row counts); blocks with z >= nseq exit before touching memory.
 struct ms_args {
-    const int4 * seqs;           // [nseq] (row0, T, state slot, first snapshot slot)
-    float * cpool; size_t cslot;   // conv state of slot s = cpool + s * cslot
-    float * spool; size_t sslot;   // ssm state of slot s = spool + s * sslot
-    float * csnap; float * ssnap;  // snapshot slot 0 of this layer
+    const int4 * seqs;           // [GDN_NSEQ_CAP] (row0, T, state slot, first snapshot slot)
+    const int * hdr;             // device nseq header (device-nseq mode: nseq = hdr[0])
+    float * cpool; size_t cslot;   // conv state of slot s = cpool + s * cslot (pool mode)
+    float * spool; size_t sslot;   // ssm state of slot s = spool + s * sslot (pool mode)
+    float * csnap; float * ssnap;  // snapshot slot 0 of this layer (pool mode)
     int Ttot;                      // rows of the whole call (qbuf layout)
+    float ** cptr;                 // pointer mode (gdn_multi::conv_ptr / ssm_ptr / conv_snap_ptr / ssm_snap_ptr:
+    float ** sptr;                 //   seqs stays 4-wide; the per-sequence pointers are separate device arrays)
+    float ** csnp; float ** ssnp;
+    int nseq, nseq_dev;            // nseq_dev: nseq read from seqs[0][0]; blocks past it exit
 };
 
 template <bool SNAP, bool MS>
@@ -85,13 +93,15 @@ __global__ void gdn_prep_k(const float * __restrict__ x, float * cstate, const f
                            int T, int C, int Hk, int Hv, int D, float qscale, float eps, float * __restrict__ csnap,
                            int ldx, int lda, int ldb, const ms_args ms) {
     if constexpr (MS) {
+        const int nseq = ms.nseq_dev ? ms.hdr[0] : ms.nseq;
+        if ((int) blockIdx.z >= nseq) return;   // whole block (grid z fixed at GDN_NSEQ_CAP in device-nseq mode)
         const int4 sd = ms.seqs[blockIdx.z];
         T = sd.y;
         if ((int) blockIdx.y >= (T > 3 ? T - 2 : 1)) return;   // whole block
         x += (int64_t) sd.x * ldx; a += (int64_t) sd.x * lda; b += (int64_t) sd.x * ldb;
         y += (int64_t) sd.x * C; decay += (int64_t) sd.x * Hv; beta += (int64_t) sd.x * Hv;
-        cstate = ms.cpool + (size_t) sd.z * ms.cslot;
-        if (SNAP) csnap = ms.csnap + (size_t) sd.w * C * 3;
+        cstate = ms.cptr ? ms.cptr[blockIdx.z] : ms.cpool + (size_t) sd.z * ms.cslot;
+        if (SNAP) csnap = (ms.csnp ? ms.csnp[blockIdx.z] : ms.csnap + (size_t) sd.w * C * 3);
     }
     const int chunk = blockIdx.x, c = chunk * D + threadIdx.x, by = blockIdx.y;
     const bool is_qk = chunk < 2 * Hk;
@@ -132,7 +142,7 @@ __global__ void gdn_prep_k(const float * __restrict__ x, float * cstate, const f
                 if (t < n0) {
                     yv[t] = silu(s0 * w.x + s1 * w.y + s2 * w.z + xt[t] * w.w);
                     s0 = s1; s1 = s2; s2 = xt[t];
-                    if (t < T - 1) {
+                    if (t < T - 1 && csnap) {
                         float * cs = csnap + (int64_t) t * C * 3 + c * 3;
                         cs[0] = s0; cs[1] = s1; cs[2] = s2;
                     }
@@ -166,7 +176,7 @@ __global__ void gdn_prep_k(const float * __restrict__ x, float * cstate, const f
         emit(t, xc[(int64_t) (t - 3) * ldx] * w.x + xc[(int64_t) (t - 2) * ldx] * w.y +
                 xc[(int64_t) (t - 1) * ldx] * w.z + xc[(int64_t) t * ldx] * w.w);
         if constexpr (SNAP) {
-            if (t < T - 1) {   // state after token t = inputs t-2, t-1, t
+            if (t < T - 1 && csnap) {   // state after token t = inputs t-2, t-1, t
                 float * cs = csnap + (int64_t) t * C * 3 + c * 3;
                 cs[0] = xc[(int64_t) (t - 2) * ldx]; cs[1] = xc[(int64_t) (t - 1) * ldx]; cs[2] = xc[(int64_t) t * ldx];
             }
@@ -194,12 +204,14 @@ gdn_scan_k(const float * __restrict__ y, const float * __restrict__ decay, const
            int T, int C, int Hk, int Hv, float eps, void * qbuf, float * __restrict__ snap, int ldz, const ms_args ms) {
     int qrow0 = 0, Tq = T;   // qbuf rows: this sequence's first row and the call's row count
     if constexpr (MS) {
+        const int nseq = ms.nseq_dev ? ms.hdr[0] : ms.nseq;
+        if ((int) blockIdx.z >= nseq) return;   // whole block (grid z fixed at GDN_NSEQ_CAP in device-nseq mode)
         const int4 sd = ms.seqs[blockIdx.z];
         T = sd.y;
         y += (int64_t) sd.x * C; decay += (int64_t) sd.x * Hv; beta += (int64_t) sd.x * Hv;
         z += (int64_t) sd.x * ldz; out += (int64_t) sd.x * Hv * 128;
-        state = ms.spool + (size_t) sd.z * ms.sslot;
-        if (SNAP) snap = ms.ssnap + (size_t) sd.w * Hv * 128 * 128;
+        state = ms.sptr ? ms.sptr[blockIdx.z] : ms.spool + (size_t) sd.z * ms.sslot;
+        if (SNAP) snap = ms.ssnp ? ms.ssnp[blockIdx.z] : ms.ssnap + (size_t) sd.w * Hv * 128 * 128;
         qrow0 = sd.x; Tq = ms.Ttot;
     }
     constexpr int D = 128, NT = 4 * R, TC = 8;   // tokens per staged chunk (16 KB of q/k double-buffered)
@@ -290,7 +302,7 @@ gdn_scan_k(const float * __restrict__ y, const float * __restrict__ decay, const
             o += __shfl_xor_sync(0xffffffff, o, 2);
             if (p == 0) ob[(int64_t) (t0 + tt) * Hv * D] = o;
             if constexpr (SNAP) {
-                if (t0 + tt < T - 1) {
+                if (t0 + tt < T - 1 && snap) {
                     float4 * Sn = reinterpret_cast<float4 *>(snap + (int64_t) (t0 + tt) * Hv * D * D + ((int64_t) h * D + j) * D);
 #pragma unroll
                     for (int m = 0; m < 8; ++m) Sn[m * 4 + p] = S[m];
@@ -392,8 +404,10 @@ void gdn_scan(const float * y, const float * decay, const float * beta, const fl
     if (ldz < Hv * D || ldz % 4) throw std::runtime_error("fast::gdn_scan: z row stride must be >= Hv*D and a multiple of 4");
     // z rows are read as float4 (z + t*ldz + h*D): the base must be 16-byte aligned too (like attn_prep's inputs)
     if (reinterpret_cast<uintptr_t>(z) & 15) throw std::runtime_error("fast::gdn_scan: z must be 16-byte aligned");
-    if (rows <= 0) rows = T <= 4 ? 128 : 32;   // decode: fused norm, 1 launch; prefill: 4x the blocks
-    if (qbuf && rows != 128) throw std::runtime_error("fast::gdn_scan: qbuf needs the fused-norm path (rows 128, T <= 4)");
+    // decode: fused norm, 1 launch (also a 5..8-row MTP verify with the quantize epilogue: the same per-token arithmetic as
+    // T = 1, the state stays in registers); prefill: 4x the blocks
+    if (rows <= 0) rows = T <= 4 || (qbuf && T <= 8) ? 128 : 32;
+    if (qbuf && rows != 128) throw std::runtime_error("fast::gdn_scan: qbuf needs the fused-norm path (rows 128, T <= 8)");
     switch (rows) {
         case 128: scan_launch<128>(y, decay, beta, z, norm_w, state, out, T, C, Hk, Hv, eps, s, qbuf, state_snap, ldz, gate); return;
         case 64:  scan_launch<64>(y, decay, beta, z, norm_w, state, out, T, C, Hk, Hv, eps, s, nullptr, state_snap, ldz, gate); break;
@@ -410,35 +424,61 @@ void gdn_layer_multi(const float * x, const float * a, const float * b, const fl
                      const gdn_multi & m, float * y, float * decay, float * beta, float * out, int Hk, int Hv, int D,
                      float eps, cudaStream_t s, void * qbuf) {
     if (D != 128) throw std::runtime_error("fast::gdn_layer_multi: D must be 128");
-    if (m.nseq < 1 || m.maxT < 1 || m.maxT > 4 || m.Ttot < 1 || !m.seqs)
-        throw std::runtime_error("fast::gdn_layer_multi: 1..4 tokens per sequence");
+    if (m.maxT < 1 || m.maxT > 8 || m.Ttot < 1 || !m.seqs)
+        throw std::runtime_error("fast::gdn_layer_multi: 1..8 tokens per sequence");
+    if (m.nseq_dev && !m.hdr) throw std::runtime_error("fast::gdn_layer_multi: device-nseq mode needs hdr");
+    if (!m.nseq_dev && (m.nseq < 1 || m.nseq > GDN_NSEQ_CAP))
+        throw std::runtime_error("fast::gdn_layer_multi: nseq must be 1..GDN_NSEQ_CAP");
     if (reinterpret_cast<uintptr_t>(z) & 15) throw std::runtime_error("fast::gdn_layer_multi: z must be 16-byte aligned");
-    if (w.gate) throw std::runtime_error("fast::gdn_layer_multi: sigmoid gate not supported (use gdn_layer)");
+    if (m.conv_ptr && !m.ssm_ptr) throw std::runtime_error("fast::gdn_layer_multi: conv_ptr needs ssm_ptr");
+    // the fused rows-128 scan writes the a16 activation of every row (qbuf, a16 scratch layout: Ttot <= 8 rows);
+    // a solo gdn_layer with qbuf refuses T > 8 the same way
+    if (qbuf && m.Ttot > 8) throw std::runtime_error("fast::gdn_layer_multi: qbuf needs Ttot <= 8 (a16 scratch layout)");
+    if ((m.conv_snap_ptr && !m.conv_ptr) || (m.ssm_snap_ptr && !m.ssm_ptr))
+        throw std::runtime_error("fast::gdn_layer_multi: snapshot pointers need the state pointers");
     const int C = 2 * Hk * D + Hv * D;
-    const bool snap = m.conv_snap && m.ssm_snap;
+    // snapshots: pool mode needs both snapshot bases; pointer mode the per-sequence pointer arrays (a null entry: none)
+    const bool snap = (m.conv_snap && m.ssm_snap) || (m.conv_snap_ptr && m.ssm_snap_ptr);
     ms_args ms;
     ms.seqs = reinterpret_cast<const int4 *>(m.seqs);
+    ms.hdr = m.hdr;
     ms.cpool = m.conv_base; ms.cslot = m.conv_slot;
     ms.spool = m.ssm_base; ms.sslot = m.ssm_slot;
     ms.csnap = m.conv_snap; ms.ssnap = m.ssm_snap;
+    ms.cptr = m.conv_ptr; ms.sptr = m.ssm_ptr;
+    ms.csnp = m.conv_snap_ptr; ms.ssnp = m.ssm_snap_ptr;
     ms.Ttot = m.Ttot;
-    // prep: grid y covers the longest sequence (blocks past a sequence's own count exit)
-    const dim3 gp(C / D, m.maxT > 3 ? m.maxT - 2 : 1, m.nseq);
+    ms.nseq = m.nseq; ms.nseq_dev = m.nseq_dev ? 1 : 0;
+    // grid: z = nseq (host mode) or fixed GDN_NSEQ_CAP (device mode, blocks past nseq exit);
+    // prep grid y covers the longest sequence (blocks past a sequence's own count exit)
+    const int gz = m.nseq_dev ? GDN_NSEQ_CAP : m.nseq;   // device-nseq: fixed launch shape
+    const dim3 gp(C / D, m.maxT > 3 ? m.maxT - 2 : 1, gz);
+    const dim3 gs(Hv, 1, gz);
     const float qs = rsqrtf((float) D);
+    // prep first (the scan reads y / decay / beta on the same stream), then the scan: rows 128 fused (the path a
+    // solo gdn_layer picks for T = 1..8 with qbuf; per-token arithmetic is R-independent, so the bits match a
+    // T = 5..8 solo call on the rows-32 path too)
     if (snap)
         gdn_prep_k<true, true><<<gp, D, 0, s>>>(x, nullptr, w.conv_w, a, b, w.dt_bias, w.ssm_a, y, decay, beta, 1, C, Hk, Hv,
                                                 D, qs, eps, nullptr, C, Hv, Hv, ms);
     else
         gdn_prep_k<false, true><<<gp, D, 0, s>>>(x, nullptr, w.conv_w, a, b, w.dt_bias, w.ssm_a, y, decay, beta, 1, C, Hk, Hv,
                                                  D, qs, eps, nullptr, C, Hv, Hv, ms);
-    // scan: rows 128 (fused norm + qbuf epilogue), as the T <= 4 single-sequence call
-    const dim3 gs(Hv, 1, m.nseq);
-    if (snap)
-        gdn_scan_k<128, true, true><<<gs, 4 * 128, 0, s>>>(y, decay, beta, z, w.norm_w, nullptr, out, 1, C, Hk, Hv, eps, qbuf,
-                                                          nullptr, Hv * D, ms);
-    else
-        gdn_scan_k<128, false, true><<<gs, 4 * 128, 0, s>>>(y, decay, beta, z, w.norm_w, nullptr, out, 1, C, Hk, Hv, eps, qbuf,
-                                                           nullptr, Hv * D, ms);
+    if (w.gate) {
+        if (snap)
+            gdn_scan_k<128, true, true, true><<<gs, 4 * 128, 0, s>>>(y, decay, beta, z, w.norm_w, nullptr, out, 1, C, Hk, Hv, eps, qbuf,
+                                                                    nullptr, Hv * D, ms);
+        else
+            gdn_scan_k<128, false, true, true><<<gs, 4 * 128, 0, s>>>(y, decay, beta, z, w.norm_w, nullptr, out, 1, C, Hk, Hv, eps, qbuf,
+                                                                     nullptr, Hv * D, ms);
+    } else {
+        if (snap)
+            gdn_scan_k<128, true, true, false><<<gs, 4 * 128, 0, s>>>(y, decay, beta, z, w.norm_w, nullptr, out, 1, C, Hk, Hv, eps, qbuf,
+                                                                     nullptr, Hv * D, ms);
+        else
+            gdn_scan_k<128, false, true, false><<<gs, 4 * 128, 0, s>>>(y, decay, beta, z, w.norm_w, nullptr, out, 1, C, Hk, Hv, eps, qbuf,
+                                                                      nullptr, Hv * D, ms);
+    }
 }
 
 // Decode step 6b (P100E_GDN_FUSE): gdn_prep_k + gdn_scan_k<128> of one T = 1 token in one launch. Grid Hv, 512 threads;
