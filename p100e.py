@@ -36,16 +36,23 @@ ONE_GPU_UBATCH = 32
 
 # Proven fast-path defaults for Qwen4-35B-A3B / Flash-Next (qwen4exp MoE engine); existing env vars always win.
 QWEN4_FAST_ENV = {
+    "P100E_FN_CPU_WORKERS": "8",
+    "P100E_FN_MERGE_INPROJ": "1",
+    "P100E_FN_SIG_A16": "1",
+    "P100E_FN_HC_Q8N_HFMA2": "1",
+    "P100E_MV_Q8_HCS_HFMA2": "1",
+    "P100E_MV_Q8_HCS_T1": "1",
+    "P100E_FN_DFLASH2_Q4": "1",
+    "P100E_FN_DF2_CONF": "0.7",
     "P100E_FN_CPU": "1",
     "P100E_FN_CPU_PCIE": "0",
-    "P100E_FN_CPU_PREFILL": "1",
+    "P100E_FN_CPU_PREFILL": "0",
     "P100E_FN_CPU_PREFILL_FEEDBACK": "1",
     "P100E_FN_CPU_PIPE": "1",
     "P100E_FN_CPU_PF": "2048",
     "P100E_FN_LAYER_MAJOR": "1",
     "P100E_FN_LM_FFN": "4096",
     "P100E_FN_LM_FFN_STREAMS": "3",
-    "P100E_FN_ADAPT": "1",
     "P100E_FN_ADAPT_Q4": "1",
     "P100E_FN_ATTN_FAST": "1",
     "P100E_FN_GRAPHS": "1",
@@ -59,8 +66,8 @@ QWEN4_FAST_ENV = {
     "P100E_FN_GROUP_REM": "1",
     "P100E_FN_KV_WIN_DELTA": "1",
     "P100E_FN_MTP_PF": "1",
-    "P100E_FN_MTP_TAU": "0.5",
-    "P100E_FN_MTP_ROWS": "6",
+    "P100E_FN_MTP_TAU": "0.7",
+    "P100E_FN_MTP_ROWS": "8",
     "P100E_FN_CKPT_SHORT": "1024",
     "P100E_FN_SHORT_READ": "64",
     "P100E_MV_Q8_HC": "1",
@@ -70,7 +77,7 @@ QWEN4_FAST_ENV = {
     "P100E_FN_HC_TAIL": "1",
     "P100E_MV_KQ_MINB": "6",
     "P100E_FN_SPLIT_LAUNCH": "1",
-    "P100E_FN_LEND": "1",
+    "P100E_FN_LEND": "0",
     "P100E_FN_LOOKUP": "1",
     "P100E_FN_LOOKUP_MAX": "5",
 }
@@ -315,8 +322,7 @@ def server_command(args, gpus, arch=""):
             cmd += ["--p100e-fn-slots", "auto"]
         if args.no_mtp:
             cmd += ["--p100e-mtp", "0"]
-        elif "--p100e-mtp" not in args.extra:
-            cmd += ["--p100e-mtp", "5"]
+        # The native server selects the draft count for local or distributed inference.
     else:
         if args.no_mtp or one_gpu:   # MTP needs 2 to 4 GPUs (src/tp_model.cu)
             cmd += ["--p100e-mtp", "0"]
@@ -354,7 +360,7 @@ def cmd_start(args):
     # nvidia-smi counts in PCI order and CUDA by default does not, so make both agree
     env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID")
     added_env = {}
-    if arch == "qwen4exp":
+    if arch == "qwen4exp" and env.get("P100E_FN_DEFAULTS") != "0":
         print("Detected Qwen4 / Flash-Next MoE model (qwen4exp): enabling fast MoE + CPU offload defaults.")
         for k, v in QWEN4_FAST_ENV.items():
             if k not in env:

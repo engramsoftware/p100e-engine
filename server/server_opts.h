@@ -9,6 +9,7 @@ struct p100e_server_opts {
     std::vector<int> devices{0, 1};   // --p100e-devices 0,1
     std::vector<double> split;        // --p100e-split a,b,..: relative tensor-parallel share per GPU (empty: equal /
                                       //   P100E_SPLIT; tp_model::opts::split)
+    bool mtp_explicit = false;
     int mtp_k = 3;                    // --p100e-mtp K (0: off; max drafts per step)
     float mtp_tau = 0.5f;             // --p100e-mtp-tau t (adaptive draft length; 0: always K)
     std::string kv_type;              // --p100e-kv f16|q8_0|q4_0 (default: -ctk when not f16, else q8_0)

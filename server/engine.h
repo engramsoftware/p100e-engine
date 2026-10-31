@@ -219,6 +219,7 @@ struct engine_fn_params {
     // serves layers [0, k) with `p100e-fn-run <model> --net-nodes a,b --net-node 0 --pipe-layers k ...`
     std::vector<std::string> pipe_nodes;   // "host:port" of node 0 and node 1 (empty: one process)
     int pipe_layers = 0;                   // k, -1 = auto
+    bool fixed_placement = false;       // freeze expert residency after sizing the slots
     std::vector<int> rank_slots;           // resident expert slots per local GPU (-1 = auto: fill the GPU); empty = hot_per_rank
     // remote expert tier: this server is node 0 and waits here for `p100e-fn-expert-server --connect`
     std::string rexp_listen;               // "host:port" (empty: off)

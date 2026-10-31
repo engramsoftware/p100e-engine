@@ -335,16 +335,23 @@ static void p100e_setenv_default(const char * k, const char * v) {
 static void p100e_apply_fn_defaults(bool has_mmproj) {
     if (const char * e = getenv("P100E_FN_DEFAULTS"); e && *e && atoi(e) == 0) return;
     static const std::pair<const char *, const char *> kDefaults[] = {
+        {"P100E_FN_CPU_WORKERS",          "8"},
+        {"P100E_FN_MERGE_INPROJ",         "1"},
+        {"P100E_FN_SIG_A16",              "1"},
+        {"P100E_FN_HC_Q8N_HFMA2",         "1"},
+        {"P100E_MV_Q8_HCS_HFMA2",         "1"},
+        {"P100E_MV_Q8_HCS_T1",            "1"},
+        {"P100E_FN_DFLASH2_Q4",           "1"},
+        {"P100E_FN_DF2_CONF",             "0.7"},
         {"P100E_FN_CPU",                  "1"},
         {"P100E_FN_CPU_PCIE",             "0"},
-        {"P100E_FN_CPU_PREFILL",          "1"},
+        {"P100E_FN_CPU_PREFILL",          "0"},
         {"P100E_FN_CPU_PREFILL_FEEDBACK", "1"},
         {"P100E_FN_CPU_PIPE",             "1"},
         {"P100E_FN_CPU_PF",               "2048"},
         {"P100E_FN_LAYER_MAJOR",          "1"},
         {"P100E_FN_LM_FFN",               "4096"},
         {"P100E_FN_LM_FFN_STREAMS",       "3"},
-        {"P100E_FN_ADAPT",                "1"},
         {"P100E_FN_ADAPT_Q4",             "1"},
         {"P100E_FN_ATTN_FAST",            "1"},
         {"P100E_FN_GRAPHS",               "1"},
@@ -358,8 +365,8 @@ static void p100e_apply_fn_defaults(bool has_mmproj) {
         {"P100E_FN_GROUP_REM",            "1"},
         {"P100E_FN_KV_WIN_DELTA",         "1"},
         {"P100E_FN_MTP_PF",               "1"},
-        {"P100E_FN_MTP_TAU",              "0.5"},
-        {"P100E_FN_MTP_ROWS",             "6"},
+        {"P100E_FN_MTP_TAU",              "0.7"},
+        {"P100E_FN_MTP_ROWS",             "8"},
         {"P100E_FN_CKPT_SHORT",           "1024"},
         {"P100E_FN_SHORT_READ",           "64"},
         {"P100E_MV_Q8_HC",                "1"},
@@ -369,7 +376,7 @@ static void p100e_apply_fn_defaults(bool has_mmproj) {
         {"P100E_FN_HC_TAIL",              "1"},
         {"P100E_MV_KQ_MINB",              "6"},
         {"P100E_FN_SPLIT_LAUNCH",         "1"},
-        {"P100E_FN_LEND",                 "1"},
+        {"P100E_FN_LEND",                 "0"},
         {"P100E_FN_LOOKUP",               "1"},
         {"P100E_FN_LOOKUP_MAX",           "5"},
     };
@@ -918,11 +925,15 @@ private:
                     fp.n_seq        = n_par;
                     fp.max_t        = o.fn_max_t > 0 ? o.fn_max_t : params_base.n_ubatch;
                     fp.hot_per_rank = o.fn_hot;
-                    fp.mtp_k        = o.mtp_k;
+                    const char * defaults = getenv("P100E_FN_DEFAULTS");
+                    const bool local_defaults = (!defaults || !*defaults || atoi(defaults) != 0) &&
+                        o.fn_pipe_nodes.empty() && o.fn_rexp_listen.empty();
+                    fp.mtp_k = local_defaults && !o.mtp_explicit ? 7 : o.mtp_k;
                     fp.lookup_max   = o.fn_lookup_max;
                     fp.pipe_nodes   = o.fn_pipe_nodes;
                     fp.pipe_layers  = o.fn_pipe_layers;
                     fp.rank_slots   = o.fn_slots;
+                    fp.fixed_placement = local_defaults && !getenv("P100E_FN_ADAPT");
                     if (fp.rank_slots.empty() && !o.devices.empty()) fp.rank_slots.assign(o.devices.size(), -1);
                     // "--p100e-fn-slots auto" (one value) = auto on every GPU
                     if (fp.rank_slots.size() == 1 && fp.rank_slots[0] < 0 && o.devices.size() > 1) fp.rank_slots.assign(o.devices.size(), -1);

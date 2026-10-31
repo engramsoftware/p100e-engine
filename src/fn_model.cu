@@ -777,6 +777,17 @@ fn_model::fn_model(const std::string & path, const std::vector<int> & devices, c
         // (the plan's pinned bytes + the reserve), else the 2-bit cold copies with a note. Two-machine modes: off unless =1
         adapt_q4_ = o_.adapt && adapt_q4_req_ != 0;
         node_plan p = plan_node(0, L_, true, fr, slots_, host_free_bytes());
+        // Automatic sizing needs the per-slot byte estimate. Once sized, load unsplit models
+        // exactly as if those slot counts had been supplied, without pinning resident copies.
+        if (o_.fixed_after_sizing && unsplit_adapt_ && adapt_q4_ && !slots_.empty()) {
+            for (size_t r = 0; r < slots_.size(); ++r) {
+                if (slots_[r] >= 0) continue;
+                if (p.rk[r].slots <= 0) throw std::runtime_error("fn_model: no room for automatic expert slots");
+                slots_[r] = p.rk[r].slots;
+            }
+            o_.adapt = unsplit_adapt_ = adapt_q4_ = false;
+            p = plan_node(0, L_, true, fr, slots_, host_free_bytes());
+        }
         if (adapt_q4_ && adapt_q4_req_ < 0 && p.host + p.reserve > p.host_free) {
             if (unsplit_adapt_)   // no 2-bit copies to fall back to (the plan would make every expert resident)
                 throw std::runtime_error("fn_model: not enough RAM for the host expert records of this unsplit file: " +

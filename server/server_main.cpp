@@ -205,6 +205,7 @@ static bool parse_p100e_args(int argc, char ** argv, std::vector<char *> & rest)
             o.kv_type = v;
         } else if (a == "--p100e-mtp") {
             if (!(v = need(i))) return false;
+            o.mtp_explicit = true;
             o.mtp_k = atoi(v);
         } else if (a == "--p100e-mtp-tau") {
             if (!(v = need(i))) return false;
@@ -390,7 +391,7 @@ static void print_p100e_help() {
         "  --p100e-split a,b,...            relative per-GPU split weights (e.g. 2,1,1)\n"
         "  --p100e-engine tp|fn             engine: tp (dense/27B) or fn (MoE: Qwen4 / Flash-Next; auto)\n"
         "  --p100e-kv f16|q8_0|q4_0         attention KV cache type (default: q8_0)\n"
-        "  --p100e-mtp K                    MTP speculative drafts per step (0 = off; default: 3)\n"
+        "  --p100e-mtp K                    MTP speculative drafts per step (0 = off; default: 7 for local fn, 3 otherwise)\n"
         "  --p100e-mtp-tau T                adaptive draft threshold (default: 0.5; 0 = always K)\n"
         "  --p100e-fn-slots a,b|auto        fn: resident experts per layer per GPU (auto = fit VRAM)\n"
         "  --p100e-fn-max-t N               fn: prefill chunk rows (default: 512)\n"
@@ -474,8 +475,8 @@ int main(int argc, char ** argv) {
         params.model_alias.insert(model_name);
     }
 
-    SRV_INF("p100e-server (fork %s, build %s), engine: devices %zu, MTP %d\n", P100E_FORK_DIR_STR,
-            llama_build_info(), g_p100e_opts.devices.size(), g_p100e_opts.mtp_k);
+    SRV_INF("p100e-server (fork %s, build %s), engine: devices %zu, MTP %s\n", P100E_FORK_DIR_STR,
+            llama_build_info(), g_p100e_opts.devices.size(), g_p100e_opts.mtp_explicit ? std::to_string(g_p100e_opts.mtp_k).c_str() : "auto");
     const bool wallclock_on = wallclock_enabled();
     if (wallclock_on) {
         log_wallclock();

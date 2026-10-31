@@ -62,6 +62,7 @@ public:
         // between tokens the least-used resident expert gives its slot to the most-used non-resident one (its Q4 bytes
         // are read from the GGUF). P100E_FN_ADAPT=0 off, _EVERY tokens between adapt steps, _MAX swaps per layer per step
         bool adapt = true;
+        bool fixed_after_sizing = false;   // resolve auto slots before loading fixed unsplit experts
         int adapt_every = 8, adapt_max = 8, adapt_max_prefill = 32;   // swaps per layer per step (decode / after a prefill chunk)
         float adapt_min = 2.0f;                                        // routed rows since the last decay an expert needs to be promoted
         bool pin_host = true;       // host experts in pinned RAM (P100E_FN_PIN=0: pageable, for boxes short on RAM)       // debug: run only the first N layers (smoke tests on small GPUs; logits are meaningless)

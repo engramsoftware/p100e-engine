@@ -52,7 +52,7 @@ Flags for llama.cpp backends (`--split-mode`, `-ngl`, `--flash-attn`, `--spec-*`
 | `--p100e-devices a,b,..` | `0,1` | GPU indices to use for tensor parallel. Give 1 to 4 indices. 2 and 4 split the 27B evenly; 3 gets uneven shares of whole heads and 256-row blocks (printed at load). With 3 or 4 GPUs the native vision encoder uses the first two. | `--p100e-devices 0` |
 | `--p100e-split a,b,..` | equal | Relative share of each `--p100e-devices` GPU, for GPUs of different size or speed. One positive weight per GPU. A split that leaves a GPU with no KV head, head group or block is refused at load. Overrides `P100E_SPLIT`. | `--p100e-split 2,1,1` |
 | `--p100e-kv f16\|q8_0\|q4_0` | `q8_0` (or `-ctk` when that is `q8_0`/`q4_0`) | KV cache type. `q8_0` costs about 17 KiB per token per GPU. `q4_0` is smaller. `f16` is the most exact. | `--p100e-kv q4_0` |
-| `--p100e-mtp K` | `3` | Maximum drafts per step for MTP speculative decoding. `0` turns MTP off. Max 3. Needs a model with the MTP ("nextn") block, else the server stops with a clear message. | `--p100e-mtp 2` |
+| `--p100e-mtp K` | 7 for local fn, 3 otherwise | Maximum drafts per step. Set to zero to disable. The local fn engine accepts up to seven with MTP or DFlash2. | `--p100e-mtp 2` |
 | `--p100e-mtp-tau t` | `0.5` | Adaptive draft length. A draft is checked only while the product of the draft head's probabilities is at least `t`. `0` always drafts the full `K`. | `--p100e-mtp-tau 0.7` |
 | `--p100e-no-remote-images` | off | Refuse http(s) `image_url` / `input_audio` / `input_video` URLs with a 400 error (no server-side downloads); `data:` URIs still work. For servers reachable from untrusted pages or hosts. | `--p100e-no-remote-images` |
 | `--p100e-mtp-multi K` | `-1` (no cap) | Maximum drafts per slot while several slots are busy. `0` stops drafting while more than one chat runs. | `--p100e-mtp-multi 0` |
@@ -486,6 +486,21 @@ These select between kernels or code paths. Defaults are the tested, fastest cho
 | `P100E_FAKE_SEQS`, `P100E_FAKE_FATAL_AT` | unset | fake server | Used only by `p100e-server-fake` tests. |
 
 ### 3.6 Flash-Next engine (`--p100e-engine fn`, experimental)
+
+The table describes the underlying engine. For local Qwen4, both launch paths use up to seven drafts, eight verify rows and a draft threshold of 0.7. To enable DFlash2, point `P100E_FN_DFLASH2` at a local draft model directory. The server uses Q4 drafts by default. Set `P100E_FN_DFLASH2_Q4=0` for Q8. The local server and `p100e.py start` use GPU prompt processing
+(`P100E_FN_CPU_PREFILL=0`), keep CPU decode pipelining on and disable VRAM lending (`P100E_FN_LEND=0`).
+With explicit slot counts the server disables adaptive placement at load. With automatic slots it sizes
+the resident set first, then holds placement fixed through warm-up and generation. This reduces variation
+between requests and can cost throughput. The pipeline across machines and remote experts retain their own placement policies.
+
+To restore the previous local tuning, set `P100E_FN_ADAPT=1`, `P100E_FN_LEND=1` and `P100E_FN_CPU_PREFILL=1`
+before launch. With automatic slots, leave `P100E_FN_ADAPT` unset to keep automatic sizing and fixed placement.
+Forcing it to zero can require enough VRAM for all experts.
+
+To compare greedy output, run `python tests/server/replay_test.py --port 8080` against an idle local server.
+It compares token IDs and text for three interleaved prompts over three passes with `cache_prompt=false`.
+Keep cache settings, model, batch shape and hardware constant. Changing them can still change responses.
+
 
 | variable | default | meaning |
 |---|---|---|

@@ -85,6 +85,12 @@ public:
         o.mtp = p.mtp_k > 0;
         o.verbose = true;   // load progress + free VRAM per layer in the server log
         o.rank_slots = p.rank_slots;
+        o.fixed_after_sizing = p.fixed_placement;
+        // Auto slots need the adaptive memory planner at load, even with swaps disabled at runtime.
+        if (p.fixed_placement && !o.rank_slots.empty() &&
+            std::all_of(o.rank_slots.begin(), o.rank_slots.end(), [](int n) { return n >= 0; })) {
+            o.adapt = false;
+        }
         o.n_seq = nseq;   // 1: nothing extra allocated (docs/FN_MULTICHAT.md piece 2)
         if (p.layer_limit > 0) { o.layer_limit = p.layer_limit; o.mtp_with_limit = true; }
         if (const char * e = getenv("P100E_FN_LAYERS"); e && atoi(e) > 0) { o.layer_limit = atoi(e); o.mtp_with_limit = true; }   // test only: first N layers
@@ -113,6 +119,10 @@ public:
             if (p.rexp_connect_s > 0) o.rexp_connect_s = p.rexp_connect_s;
         }
         m_ = std::make_unique<fn_model>(p.model_path, p.devices, o);
+        if (p.fixed_placement) {
+            m_->set_adapt(false);
+            fprintf(stderr, "engine_fn: fixed expert placement after load\n");
+        }
         if (p.mtp_k > 0 && !m_->has_mtp() && !m_->has_dflash2()) throw std::runtime_error("fn: the model has no MTP (nextn) block or DFlash2; run with MTP off");
         if (p.mtp_k > m_->verify_rows() - 1)   // pipe mode keeps MTP_ROWS (or P100E_FN_MTP_ROWS < k + 1)
             throw std::runtime_error("fn: mtp k " + std::to_string(p.mtp_k) + " needs verify rows >= " + std::to_string(p.mtp_k + 1) + " (P100E_FN_MTP_ROWS; not in pipe mode)");
@@ -387,7 +397,7 @@ public:
             force_slot_ = -1;
         } catch (...) {
             force_slot_ = -1;
-            m_->set_adapt(true);
+            m_->set_adapt(!p_.fixed_placement);
             m_->warm_restore();
             throw;
         }
@@ -403,7 +413,7 @@ public:
             if (lk_max_ > 0) S.lk.reset_stats();
         }
         tick_ = 0;
-        m_->set_adapt(true);
+        m_->set_adapt(!p_.fixed_placement);
         m_->warm_restore();
         closed_ = 0;
         st_ = engine_stats{};

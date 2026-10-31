@@ -46,9 +46,18 @@ python p100e.py start path/to/Qwen4-35B-A3B.gguf --mmproj path/to/mmproj-Q8_0.gg
 
 Full walkthrough: [docs/GETTING_STARTED.md](docs/GETTING_STARTED.md) · All flags: [docs/FLAGS.md](docs/FLAGS.md) · Copy-paste recipes: [docs/QUICKSTART.md](docs/QUICKSTART.md).
 
+## Repeatable requests
+
+The local Qwen4 server keeps expert placement fixed after startup and processes prompts on the GPU.
+For repeatability checks, use greedy decoding and keep prompt caching off across runs.
+See [server settings and the replay test](docs/FLAGS.md#36-flash-next-engine---p100e-engine-fn-experimental)
+for the throughput tradeoff and overrides.
+
 ## What you get
 
 - **Tensor parallel over 1 to 4 GPUs.** Weights stay resident in VRAM. Two or four GPUs get equal shares. Three GPUs, or GPUs of different sizes, get uneven shares (see Multi-GPU below).
+- **IQ4_XS experts.** Grouped CUDA kernels process up to eight columns at once. The AVX2 CPU pool can also run these experts directly from GGUF blocks.
+- **Multi-image requests.** The HTTP request body limit is 512 MiB including base64 encoding. Set a smaller proxy limit if needed.
 - **Hand-written kernels** for decode, prefill, attention and the delta-net (the linear-attention part of the model). One CUDA graph per decode step.
 - **MTP speculative decoding.** The model's own extra "next token" block drafts up to 3 tokens per step. The engine checks them in one pass. Output is identical to normal greedy decoding.
 - **Long context.** Paged KV cache shared by all chats, with `f16`, `q8_0` (default) or `q4_0` storage.
