@@ -305,9 +305,62 @@ inline void q8n_to_f32(const void * w, float * out, int64_t n_in, int64_t n_out,
 // launch). P100 hold 2, T = 4 up incl. silu: f16 path 34.1 us, q8n RPW 8 + fold 27.5. All give the same bits.
 inline int q8n_env(const char * n, int dflt) { const char * e = getenv(n); return e && *e ? atoi(e) : dflt; }
 inline bool q8n_silu_fold() { static const bool v = q8n_env("P100E_FN_HC_Q8N_SILU", 1) != 0; return v; }
+// HFMA2 path (P100E_FN_HC_Q8N_HFMA2=1): stages x as half2 (2x less smem) and accumulates in Pascal's 2:1 native __hfma2
+// with zero F2F inside the inner loop; widens to f32 once before the warp reduction.
+template <int T, int NW, int RPW, bool SILU>
+__global__ void __launch_bounds__(32 * NW) q8n_hfma2_k(const char * __restrict__ w, const float * __restrict__ x, float * __restrict__ y,
+                                                       int n_in, int n_out, size_t rb, float sc) {
+    extern __shared__ half2 q8n_xh[];   // [T][n_in / 2]
+    const int nh = n_in >> 1;
+    for (int i = threadIdx.x + 32 * threadIdx.y; i < T * nh; i += 32 * NW) {
+        const float a = x[2 * i], b = x[2 * i + 1];
+        q8n_xh[i] = SILU ? __floats2half2_rn(q8n_silu(a * sc), q8n_silu(b * sc)) : __floats2half2_rn(a, b);
+    }
+    __syncthreads();
+    const int lane = threadIdx.x, nb = n_in / 32;
+    const half2 bias = __float2half2_rn(1152.0f);
+    for (int rr = 0; rr < RPW; ++rr) {
+        const int row = (blockIdx.x * NW + threadIdx.y) * RPW + rr;
+        if (row >= n_out) return;
+        const char * r = w + (size_t) row * rb;
+        half2 acc[T];
+#pragma unroll
+        for (int j = 0; j < T; ++j) acc[j] = __float2half2_rn(0.0f);
+        for (int k = 4 * lane; k < n_in; k += 128) {
+            const uint32_t v = __ldg((const uint32_t *) (r + k)) ^ 0x80808080u;
+            const half2 d2 = __half2half2(__ldg((const half *) (r + 32 * nb + 2 * (k >> 5))));
+            const uint32_t lo = __byte_perm(v, 0x64646464u, 0x4140);
+            const uint32_t hi = __byte_perm(v, 0x64646464u, 0x4342);
+            const half2 w0 = __hmul2(__hsub2(*((const half2 *) &lo), bias), d2);
+            const half2 w1 = __hmul2(__hsub2(*((const half2 *) &hi), bias), d2);
+            const int kh = k >> 1;
+#pragma unroll
+            for (int j = 0; j < T; ++j) {
+                const half2 * xp = q8n_xh + j * nh + kh;
+                acc[j] = __hfma2(w0, xp[0], acc[j]);
+                acc[j] = __hfma2(w1, xp[1], acc[j]);
+            }
+        }
+#pragma unroll
+        for (int j = 0; j < T; ++j) {
+            const float2 f = __half22float2(acc[j]);
+            float v = f.x + f.y;
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) v += __shfl_xor_sync(0xffffffffu, v, o, 32);
+            if (lane == 0) y[(size_t) j * n_out + row] = v;
+        }
+    }
+}
 template <int TT, int RPW>
 inline void q8n_launch_r(const char * wc, const float * x, float * y, int n_in, int n_out, size_t rb, float silu_scale, int dq, cudaStream_t s) {
     const dim3 grid((unsigned) ((n_out + Q8N_NW * RPW - 1) / (Q8N_NW * RPW))), blk(32, Q8N_NW);
+    static const bool hfma2 = q8n_env("P100E_FN_HC_Q8N_HFMA2", 0) != 0;
+    if (hfma2) {
+        const size_t sh = (size_t) TT * (n_in >> 1) * sizeof(half2);
+        if (silu_scale > 0.0f) q8n_hfma2_k<TT, Q8N_NW, RPW, true><<<grid, blk, sh, s>>>(wc, x, y, n_in, n_out, rb, silu_scale);
+        else                   q8n_hfma2_k<TT, Q8N_NW, RPW, false><<<grid, blk, sh, s>>>(wc, x, y, n_in, n_out, rb, 0.0f);
+        return;
+    }
     const size_t sh = (size_t) TT * n_in * 4;
     if (silu_scale > 0.0f) {
         if (dq) q8n_gemv_k<TT, Q8N_NW, RPW, true, 1><<<grid, blk, sh, s>>>(wc, x, y, n_in, n_out, rb, silu_scale);

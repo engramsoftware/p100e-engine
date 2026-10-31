@@ -449,8 +449,102 @@ q8_hcs(const char * __restrict__ w, const float * __restrict__ x, const mv_dst d
 #define Q8HCS_GEOS(X) \
     X(1, 4, 1, 128) X(2, 8, 1, 128) X(3, 4, 2, 128) X(4, 2, 1, 128) X(5, 2, 2, 128) X(6, 4, 1, 64) X(7, 8, 1, 64) \
     X(8, 8, 2, 64) X(9, 4, 2, 64) X(10, 2, 1, 64) X(11, 1, 1, 128) X(12, 16, 1, 64) X(13, 8, 2, 128) X(14, 4, 4, 64)
+// Clean-room Pascal sm_60 HFMA2 hc-down (P100E_MV_Q8_HCS_HFMA2=1): stages x as half2 (2x less smem, fits 2 blocks/SM
+// at T=6 P=128), decodes 16 int8 weights once via 1024-bias half2 subtraction (zero I2F/F2F), runs 8x __hfma2 per
+// column, and accumulates per-chunk scale d in FP32.
+template <int NW, int RW, int T, int P>
+static __global__ void __launch_bounds__(WARP_SIZE*NW)
+q8_hcs_hfma2(const char * __restrict__ w, const float * __restrict__ x, const mv_dst dst, const int nb, const int n_in,
+             const int n_out, const int row_bytes) {
+    __shared__ half2 xs[T][8][P];
+    const int lane = threadIdx.x, tid = threadIdx.x + WARP_SIZE*threadIdx.y;
+    const int nch  = 2*nb;
+    const int row0 = (blockIdx.x*NW + threadIdx.y)*RW;
+    const char * xr[RW];
+#pragma unroll
+    for (int i = 0; i < RW; ++i) xr[i] = wrm_pin(w + (size_t) min(row0 + i, n_out - 1)*row_bytes);
+    float acc[RW][T];
+#pragma unroll
+    for (int i = 0; i < RW; ++i)
+#pragma unroll
+        for (int j = 0; j < T; ++j) acc[i][j] = 0.0f;
+    const half2 bias = __float2half2_rn(1152.0f);
+    for (int p0 = 0; p0 < nch; p0 += P) {
+        const int np = min(P, nch - p0);
+        __syncthreads();
+#pragma unroll
+        for (int j = 0; j < T; ++j) {
+            const float4 * xj = (const float4 *) (x + (size_t) j*n_in) + 4*p0;
+            for (int e = tid; e < 4*P; e += WARP_SIZE*NW) {
+                const int c = e >> 2, k = e & 3;
+                if (c < np) {
+                    const float4 v = __ldg(xj + e);
+                    xs[j][2*k + 0][c] = __floats2half2_rn(v.x, v.y);
+                    xs[j][2*k + 1][c] = __floats2half2_rn(v.z, v.w);
+                }
+            }
+        }
+        __syncthreads();
+        for (int c = p0 + lane; c < p0 + np; c += WARP_SIZE) {
+            half2 wh[RW][8];
+            float df[RW];
+#pragma unroll
+            for (int i = 0; i < RW; ++i) {
+                const uint4 q = __ldg((const uint4 *) (xr[i] + 16*c));
+                const unsigned short db = __ldg((const unsigned short *) (xr[i] + 32*nb + 2*(c >> 1)));
+                df[i] = __half2float(*((const half *) &db));
+                const uint32_t qw[4] = {q.x ^ 0x80808080u, q.y ^ 0x80808080u, q.z ^ 0x80808080u, q.w ^ 0x80808080u};
+#pragma unroll
+                for (int k = 0; k < 4; ++k) {
+                    const uint32_t lo = __byte_perm(qw[k], 0x64646464u, 0x4140);
+                    const uint32_t hi = __byte_perm(qw[k], 0x64646464u, 0x4342);
+                    wh[i][2*k + 0] = __hsub2(*((const half2 *) &lo), bias);
+                    wh[i][2*k + 1] = __hsub2(*((const half2 *) &hi), bias);
+                }
+            }
+            const int co = c - p0;
+#pragma unroll
+            for (int j = 0; j < T; ++j) {
+                half2 xv[8];
+#pragma unroll
+                for (int k = 0; k < 8; ++k) xv[k] = xs[j][k][co];
+#pragma unroll
+                for (int i = 0; i < RW; ++i) {
+                    half2 sh = __hmul2(wh[i][0], xv[0]);
+#pragma unroll
+                    for (int k = 1; k < 8; ++k) sh = __hfma2(wh[i][k], xv[k], sh);
+                    const float2 f = __half22float2(sh);
+                    acc[i][j] = fmaf(df[i], f.x + f.y, acc[i][j]);
+                }
+            }
+        }
+    }
+    float mine = 0.0f;
+#pragma unroll
+    for (int i = 0; i < RW; ++i)
+#pragma unroll
+        for (int j = 0; j < T; ++j) {
+            const float v = warp_reduce_sum(acc[i][j]);
+            if (lane == i*T + j) mine = v;
+        }
+    const int i = lane / T, j = lane - (lane / T)*T;
+    if (lane < RW*T && row0 + i < n_out) {
+        if (dst.np == 1) dst.y[0][(size_t) j*n_out + row0 + i] = mine;
+        else             mv_store(dst, j, row0 + i, mine);
+    }
+}
 template <int NW, int RW, int T, int P>
 static bool q8hcs_call(const char * w, const float * x, const mv_dst & d, int nb, int n_in, int n_out, int rb, cudaStream_t s) {
+    static const bool hfma2 = getenv("P100E_MV_Q8_HCS_HFMA2") && atoi(getenv("P100E_MV_Q8_HCS_HFMA2")) != 0;
+    if (hfma2) {
+        if constexpr (RW*T <= 32 && (size_t) T*8*P*4 <= 48*1024) {
+            const dim3 grid((n_out + NW*RW - 1)/(NW*RW)), blk(WARP_SIZE, NW);
+            q8_hcs_hfma2<NW, RW, T, P><<<grid, blk, 0, s>>>(w, x, d, nb, n_in, n_out, rb);
+            return true;
+        } else {
+            return false;
+        }
+    }
     if constexpr (RW*T <= 32 && (size_t) T*4*P*16 <= 48*1024) {
         const dim3 grid((n_out + NW*RW - 1)/(NW*RW)), blk(WARP_SIZE, NW);
         q8_hcs<NW, RW, T, P><<<grid, blk, 0, s>>>(w, x, d, nb, n_in, n_out, rb);
