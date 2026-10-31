@@ -20,6 +20,12 @@
 # at run time, so this build stays static and CPU-only. A static ggml-cuda in the same exe would collide
 # with p100e_core's ggml_cuda_* / ggml_abort / conversion symbols, and MSVC may silently link one copy (server/README.md).
 
+option(P100E_GLIMMER_SERVER "Build p100e-server for Muse Glimmer TP2 instead of the legacy tokenizer fork" OFF)
+if(P100E_GLIMMER_SERVER)
+    add_subdirectory(server/glimmer)
+    return()
+endif()
+
 option(P100E_SERVER "build p100e-server (needs the llama.cpp fork sources, P100E_FORK_DIR)" ON)
 set(P100E_FORK_DIR "${CMAKE_SOURCE_DIR}/third_party/llama.cpp-fork" CACHE PATH
     "llama.cpp fork source tree (at P100E_FORK_COMMIT)")

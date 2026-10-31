@@ -1,5 +1,10 @@
 # Changelog
 
+## Glimmer source preview
+
+- Added an optional Linux build of p100e-server for Muse Glimmer 1.5 30B Q8 on two P100s. See [build and test instructions](server/glimmer/README.md).
+- Added a fused Q8 gate and up projection with SiLU, alternating peer buffers, CUDA graph replay and a bounded host prompt cache.
+
 ## v0.2.0
 
 - Added **Qwen4-35B-A3B** (`qwen4exp`) MoE support with hybrid GPU/CPU expert offload, grouped Q8/Q6/Q5/Q4 kernels, and adaptive expert lending.

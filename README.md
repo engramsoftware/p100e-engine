@@ -8,6 +8,7 @@ Why? Tesla P100 cards are inexpensive and still offer fast HBM2 bandwidth, but m
 
 | model | architecture | how it runs |
 |---|---|---|
+| **Muse Glimmer 1.5 30B** | Q8_0 text | [Optional Glimmer build](server/glimmer/README.md) of `p100e-server`, dual P100, 256K Q8 KV, greedy decoding, streaming and tool calls |
 | **Qwen4-35B-A3B** | `qwen4exp` (MoE + hybrid DeltaNet/QSA + vision) | `p100e-server` auto-selects the MoE engine (`--p100e-engine fn`) and fast defaults; cold experts offload to CPU RAM; supports multi-chat (`-np 4`) and native `nvit` vision |
 | **Qwen3.8-27B** (and other `qwen35` models) | `qwen35` (hybrid dense + vision) | `p100e-server` / `p100e-run`, tensor parallel over 1 to 4 GPUs |
 | **Qwen3.8-Flash-Next** | `qwen4exp` | Same MoE engine as Qwen4 |
