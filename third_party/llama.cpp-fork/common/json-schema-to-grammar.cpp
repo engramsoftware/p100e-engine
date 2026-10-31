@@ -14,6 +14,8 @@
 using json = common_json;
 
 static std::string build_repetition(const std::string & item_rule, int min_items, int max_items, const std::string & separator_rule = "") {
+    // Keep contradictory array bounds from producing an invalid repetition.
+    max_items = std::max(min_items, max_items);
     auto has_max = max_items != std::numeric_limits<int>::max();
 
     if (max_items == 0) {
