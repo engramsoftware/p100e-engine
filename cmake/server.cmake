@@ -91,6 +91,8 @@ if(P100E_SERVER)
         ${FORK_SRV}/server-stream.cpp
         ${FORK_SRV}/server-http.cpp
     )
+    # Allow multi-image conversations up to 512 MiB on the wire, including base64.
+    target_compile_definitions(cpp-httplib PUBLIC CPPHTTPLIB_PAYLOAD_MAX_LENGTH=536870912)
     target_link_libraries(p100e_server_obj PUBLIC llama-common mtmd cpp-httplib)
     function(p100e_server_opts t)
         # server/stub first: its ui.h (no web UI assets) replaces the generated tools/ui/ui.h
