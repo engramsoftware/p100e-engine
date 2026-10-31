@@ -404,9 +404,9 @@ void gdn_scan(const float * y, const float * decay, const float * beta, const fl
     if (ldz < Hv * D || ldz % 4) throw std::runtime_error("fast::gdn_scan: z row stride must be >= Hv*D and a multiple of 4");
     // z rows are read as float4 (z + t*ldz + h*D): the base must be 16-byte aligned too (like attn_prep's inputs)
     if (reinterpret_cast<uintptr_t>(z) & 15) throw std::runtime_error("fast::gdn_scan: z must be 16-byte aligned");
-    // decode: fused norm, 1 launch (also a 5..8-row MTP verify with the quantize epilogue: the same per-token arithmetic as
+    // decode: fused norm, 1 launch (including 5..8-row MTP verify: the same per-token arithmetic as
     // T = 1, the state stays in registers); prefill: 4x the blocks
-    if (rows <= 0) rows = T <= 4 || (qbuf && T <= 8) ? 128 : 32;
+    if (rows <= 0) rows = T <= 8 ? 128 : 32;
     if (qbuf && rows != 128) throw std::runtime_error("fast::gdn_scan: qbuf needs the fused-norm path (rows 128, T <= 8)");
     switch (rows) {
         case 128: scan_launch<128>(y, decay, beta, z, norm_w, state, out, T, C, Hk, Hv, eps, s, qbuf, state_snap, ldz, gate); return;

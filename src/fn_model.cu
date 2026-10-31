@@ -1101,8 +1101,11 @@ void fn_model::gemm_pk(rank_state & S, const fast::packed_weight & pk, bool raw,
         CB(cublasSgemm(S.cb, CUBLAS_OP_T, CUBLAS_OP_N, (int) pk.n_out, T, (int) pk.n_in, &one, (const float *) pk.data, (int) pk.n_in, x, (int) pk.n_in, &zero, y, (int) pk.n_out));
         return;
     }
-    // large chunks: f16 cuBLAS with f32 accumulate (P100E_FN_GEMM_T = min rows, default 64; 0 = always the fold GEMM)
-    static const int cublas_min_t = getenv("P100E_FN_GEMM_T") ? atoi(getenv("P100E_FN_GEMM_T")) : 0;   // P100: the fold GEMM beat cuBLAS fp16 (maxwell_sgemm_fp16, no tensor cores) by ~4%, so off by default
+    // large chunks: f16 cuBLAS with f32 accumulate (P100E_FN_GEMM_T = min rows; 0 = always the fold GEMM).
+    // On Pascal (sm_60, no tensor cores) the fold GEMM beats cuBLAS fp16, so default 0; on cc >= 7.0 (RTX 3070 sm_86)
+    // Tensor Cores crush fold_gemm, so default 16 unless P100E_FN_GEMM_T overrides it.
+    static const int cublas_env = getenv("P100E_FN_GEMM_T") ? atoi(getenv("P100E_FN_GEMM_T")) : -1;
+    const int cublas_min_t = cublas_env >= 0 ? cublas_env : (S.has_tc ? 16 : 0);
     if (cublas_min_t > 0 && T >= cublas_min_t && pk.type != GGML_TYPE_F16) {
         fast::gemm_packed_cublas32(pk, x, y, T, S.gemm_scratch, S.gemm_bytes, S.s, S.cb);
         return;
@@ -2276,18 +2279,41 @@ void fn_model::load(const std::vector<int> & devices) {
     ram_reserve_check(R);
     rk_.resize(R);
     const int T = std::max(o_.max_t, 1);
+    // Check per-rank compute capability first so heterogeneous TP (e.g. P100 sm_60 + RTX 3070 sm_86) can
+    // enable Tensor Core prefill per rank and optional asymmetric GDN head split (P100E_FN_GDN_ASYM, auto on P100+3070).
+    std::vector<int> cc_maj(R, 0);
+    for (int r = 0; r < R; ++r) {
+        int maj = 0;
+        cudaDeviceGetAttribute(&maj, cudaDevAttrComputeCapabilityMajor, devices[r]);
+        cc_maj[r] = maj;
+    }
+    const int asym_env = getenv("P100E_FN_GDN_ASYM") ? atoi(getenv("P100E_FN_GDN_ASYM")) : -1;
+    const bool gdn_asym = R == 2 && HK_ == 16 && HV_ == 32 &&
+                          (asym_env > 0 || (asym_env < 0 && cc_maj[0] == 6 && cc_maj[1] >= 8));
     for (int r = 0; r < R; ++r) {
         rank_state & S = rk_[r];
         S.dev = devices[r];
+        S.has_tc = cc_maj[r] >= 7;
         CK(cudaSetDevice(S.dev));
         {
             const bool tp = o_.tp && R > 1 && H_ % R == 0 && HKV_ % R == 0 && HK_ % R == 0 && HV_ % R == 0 && (H_ / HKV_) % 1 == 0 &&
                             ((int64_t) (H_ / R) * HD_) % 256 == 0 && ((int64_t) (HV_ / R) * DV_) % 256 == 0 && (HV_ / R) % 4 == 0;
             const int d = tp ? R : 1, rr = tp ? r : 0;
-            S.Hr = H_ / d; S.HKVr = HKV_ / d; S.HKr = HK_ / d; S.HVr = HV_ / d; S.CONVr = 2 * S.HKr * DK_ + S.HVr * DV_;
-            S.h0 = rr * S.Hr; S.hkv0 = rr * S.HKVr; S.hk0 = rr * S.HKr; S.hv0 = rr * S.HVr;
-            if (o_.verbose) printf("fn_model: rank %d dense split: q heads %d..%d kv %d..%d gdn k %d..%d v %d..%d%s\n", r, S.h0, S.h0 + S.Hr - 1, S.hkv0,
-                                   S.hkv0 + S.HKVr - 1, S.hk0, S.hk0 + S.HKr - 1, S.hv0, S.hv0 + S.HVr - 1, tp ? "" : " (replicated)");
+            S.Hr = H_ / d; S.HKVr = HKV_ / d;
+            if (tp && gdn_asym) {
+                S.HKr = r == 0 ? 10 : 6;
+                S.HVr = r == 0 ? 20 : 12;
+                S.hk0 = r == 0 ? 0 : 10;
+                S.hv0 = r == 0 ? 0 : 20;
+            } else {
+                S.HKr = HK_ / d; S.HVr = HV_ / d;
+                S.hk0 = rr * S.HKr; S.hv0 = rr * S.HVr;
+            }
+            S.CONVr = 2 * S.HKr * DK_ + S.HVr * DV_;
+            S.h0 = rr * S.Hr; S.hkv0 = rr * S.HKVr;
+            if (o_.verbose) printf("fn_model: rank %d dense split: q heads %d..%d kv %d..%d gdn k %d..%d v %d..%d%s%s\n", r, S.h0, S.h0 + S.Hr - 1, S.hkv0,
+                                   S.hkv0 + S.HKVr - 1, S.hk0, S.hk0 + S.HKr - 1, S.hv0, S.hv0 + S.HVr - 1,
+                                   tp ? (gdn_asym ? " (asym GDN)" : "") : " (replicated)", S.has_tc ? " [TC]" : "");
         }
         for (int o = 0; o < R; ++o) {
             if (o == r) continue;
@@ -3492,10 +3518,17 @@ bool fn_model::ffn_grouped(rank_state & S, int il, const float * cur, float * ou
             a.dst = S.a; for (int w = 8; w >= 1; --w) launch_grouped(lay, p.g[w], (int) t.g[w].size(), a, S.s, w);
             a.dst = S.b; for (int w = 8; w >= 1; --w) launch_grouped(lay, p.u[w], (int) t.u[w].size(), a, S.s, w);
         }
-        for (const fold_job & fj : b.fold_jobs) {   // gate | up through the fold GEMM on the expert's rows
+        static const int moe_cb_env = getenv("P100E_FN_GEMM_T") ? atoi(getenv("P100E_FN_GEMM_T")) : -1;
+        const int moe_cb_min = moe_cb_env >= 0 ? moe_cb_env : (S.has_tc ? 16 : 0);
+        for (const fold_job & fj : b.fold_jobs) {   // gate | up through the fold GEMM (or cuBLAS Tensor Core on cc >= 7.0)
             const float * xr = S.gath + (size_t) fj.x.r0 * E_;
-            fast::gemm_packed(fj.pg, xr, S.a + (size_t) fj.x.r0 * FFE_, fj.x.n, S.gemm_scratch, S.gemm_bytes, S.s, S.cb);
-            fast::gemm_packed(fj.pu, xr, S.b + (size_t) fj.x.r0 * FFE_, fj.x.n, S.gemm_scratch, S.gemm_bytes, S.s, S.cb);
+            if (moe_cb_min > 0 && fj.x.n >= moe_cb_min) {
+                fast::gemm_packed_cublas32(fj.pg, xr, S.a + (size_t) fj.x.r0 * FFE_, fj.x.n, S.gemm_scratch, S.gemm_bytes, S.s, S.cb);
+                fast::gemm_packed_cublas32(fj.pu, xr, S.b + (size_t) fj.x.r0 * FFE_, fj.x.n, S.gemm_scratch, S.gemm_bytes, S.s, S.cb);
+            } else {
+                fast::gemm_packed(fj.pg, xr, S.a + (size_t) fj.x.r0 * FFE_, fj.x.n, S.gemm_scratch, S.gemm_bytes, S.s, S.cb);
+                fast::gemm_packed(fj.pu, xr, S.b + (size_t) fj.x.r0 * FFE_, fj.x.n, S.gemm_scratch, S.gemm_bytes, S.s, S.cb);
+            }
         }
         k::silu_mul(S.a + (size_t) rb0 * FFE_, S.b + (size_t) rb0 * FFE_, (int64_t) nb * FFE_, S.s);
         // down: the batch's nb silu rows as a16 columns (col = r - rb0), outputs = rows of S.gout [NR][E]
@@ -3508,11 +3541,14 @@ bool fn_model::ffn_grouped(rank_state & S, int il, const float * cur, float * ou
             const dptr & p = ddn[lay];
             for (int w = 8; w >= 1; --w) launch_grouped(lay, p.d[w], (int) t.d[w].size(), d, S.s, w);
         }
-        for (const fold_job & fj : b.fold_jobs) {   // down through the fold GEMM: f32 silu rows of S.a -> S.gout rows
+        for (const fold_job & fj : b.fold_jobs) {   // down through the fold GEMM (or cuBLAS Tensor Core on cc >= 7.0)
             fast::packed_weight pd;
             pd.type = fj.x.hl >= 0 ? L.hot_down.type : (fj.x.hh >= 0 ? fj.x.src->hhot_down.type : fj.x.src->cold_down.type);
             pd.n_in = FFE_; pd.n_out = E_; pd.data = (void *) fj.wd; pd.bytes = (size_t) fj.rbd * E_; pd.layout = fj.ld;
-            fast::gemm_packed(pd, S.a + (size_t) fj.x.r0 * FFE_, S.gout + (size_t) fj.x.r0 * E_, fj.x.n, S.gemm_scratch, S.gemm_bytes, S.s, S.cb);
+            if (moe_cb_min > 0 && fj.x.n >= moe_cb_min)
+                fast::gemm_packed_cublas32(pd, S.a + (size_t) fj.x.r0 * FFE_, S.gout + (size_t) fj.x.r0 * E_, fj.x.n, S.gemm_scratch, S.gemm_bytes, S.s, S.cb);
+            else
+                fast::gemm_packed(pd, S.a + (size_t) fj.x.r0 * FFE_, S.gout + (size_t) fj.x.r0 * E_, fj.x.n, S.gemm_scratch, S.gemm_bytes, S.s, S.cb);
         }
     };
     // P100E_FN_SPLIT_LAUNCH: the no-copy batch, launched (own tables) right after the first staged batch's copies are queued
@@ -4309,7 +4345,9 @@ void fn_model::ar_init() {
     (void) cudaGetDevice(&cur_dev);
     p100e::fnar::exchange_opts o;
     o.devices = {rk_[0].dev, rk_[1].dev};
-    const int ar_max_t = o_.n_seq > 1 ? MC_ROWS_MAX : 8;   // seg_on(T): T <= 8 (a batched forward: up to MC_ROWS_MAX rows)
+    const int base_ar_t = o_.n_seq > 1 ? MC_ROWS_MAX : 8;   // seg_on(T): T <= 8 (a batched forward: up to MC_ROWS_MAX rows)
+    const int ar_max_t = host ? std::min(512, std::max(o_.max_t, base_ar_t)) : base_ar_t;
+    ar_max_t_ = ar_max_t;
     o.slot_floats = (size_t) ar_max_t * E_;
     o.host_mode = hm;
     if (const char * t = getenv("P100E_FN_AR_TIMEOUT_MS")) o.timeout_ms = std::max(50, atoi(t));
@@ -4337,7 +4375,7 @@ void fn_model::ar_init() {
 // host mode: the eager allreduce (graphs off, or a forward outside the segment graphs) uses
 // the flag exchange too: both publishes (each kicked to the GPU), then both waits. Same add, same bits.
 bool fn_model::ar_eager_on(int T) {
-    if (!arx_ || ar_dead_ || rk_.size() != 2 || T > (o_.n_seq > 1 ? MC_ROWS_MAX : 8)) return false;
+    if (!arx_ || ar_dead_ || rk_.size() != 2 || T > ar_max_t_) return false;
     if (!(g_ar_ab >= 0 ? g_ar_ab == 1 : ar_req_)) return false;
     if (((p100e::fnar::exchange *) arx_.get())->timeouts()) {
         ar_dead_ = true;

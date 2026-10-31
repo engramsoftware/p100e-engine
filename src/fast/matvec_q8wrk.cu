@@ -81,6 +81,7 @@ q8_wrk(const char * __restrict__ w, const float * __restrict__ x, const mv_dst d
                 }
             };
             col(wic<0>{}); col(wic<1>{}); col(wic<2>{}); col(wic<3>{});
+            col(wic<4>{}); col(wic<5>{}); col(wic<6>{}); col(wic<7>{});
         };
         for (int c0 = 0; c0 < nch; c0 += kph) {
             const int cn = min(kph, nch - c0);
@@ -146,7 +147,7 @@ q8_wrk(const char * __restrict__ w, const float * __restrict__ x, const mv_dst d
 // launch_q8_wrm keeps q8_wrm)
 // T = 1: one column of x is 4 B x n_in, so 48 KB stage n_in <= 12288 in ONE phase (every shard of
 // the 27B model: 3072 / 5120 / 8704 / 10240): staged once per block, then a plain persistent row stream
-#define Q8K_GEOS(X) X(61, 16, 2, 48*1024, 1, 4) X(62, 8, 2, 24*1024, 2, 4) X(63, 8, 2, 32*1024, 2, 4) \
+#define Q8K_GEOS(X) X(61, 16, 2, 48*1024, 1, 8) X(62, 8, 2, 24*1024, 2, 8) X(63, 8, 2, 32*1024, 2, 8) \
                     X(64, 24, 2, 48*1024, 1, 1) X(65, 32, 1, 48*1024, 1, 1)
 
 const char * q8k_geo_name(int g) {
@@ -169,7 +170,7 @@ static bool q8k_launch_t(const char * w, const float * x, const mv_dst & d, int 
     if (kph > PS) return false;
     const size_t smem = (size_t) T*4*PS*16;   // planes of PS chunks (<= SB)
     struct entry { int dev, t, nblk; };   // persistent grid: resident blocks, cached per (device, T)
-    static entry cache[8];
+    static entry cache[32];
     static int ncache = 0;
     int dev = 0;
     cudaGetDevice(&dev);
@@ -180,7 +181,7 @@ static bool q8k_launch_t(const char * w, const float * x, const mv_dst & d, int 
         cudaOccupancyMaxActiveBlocksPerMultiprocessor(&per_sm, q8_wrk<NW, RW, T, SB, MINB>, WARP_SIZE*NW, smem);
         cudaDeviceGetAttribute(&nsm, cudaDevAttrMultiProcessorCount, dev);
         nblk = std::max(1, per_sm)*nsm;
-        if (ncache < 8) cache[ncache++] = entry{dev, T, nblk};
+        if (ncache < 32) cache[ncache++] = entry{dev, T, nblk};
     }
     const int ntiles = (n_out + RW - 1)/RW;
     const int grid = std::max(1, std::min(nblk, (ntiles + NW - 1)/NW));
@@ -199,6 +200,10 @@ static bool q8k_launch(const char * w, const float * x, const mv_dst & d, int T,
             case 2: return q8k_launch_t<NW, RW, 2, SB, MINB>(w, x, d, nb, n_out, rb, s);
             case 3: return q8k_launch_t<NW, RW, 3, SB, MINB>(w, x, d, nb, n_out, rb, s);
             case 4: return q8k_launch_t<NW, RW, 4, SB, MINB>(w, x, d, nb, n_out, rb, s);
+            case 5: return q8k_launch_t<NW, RW, 5, SB, MINB>(w, x, d, nb, n_out, rb, s);
+            case 6: return q8k_launch_t<NW, RW, 6, SB, MINB>(w, x, d, nb, n_out, rb, s);
+            case 7: return q8k_launch_t<NW, RW, 7, SB, MINB>(w, x, d, nb, n_out, rb, s);
+            case 8: return q8k_launch_t<NW, RW, 8, SB, MINB>(w, x, d, nb, n_out, rb, s);
             default: return false;
         }
     }
@@ -209,7 +214,7 @@ static bool q8k_launch(const char * w, const float * x, const mv_dst & d, int T,
 // or 61..65. Read once.
 static bool q8k_geo_ok(long g) { return g == 0 || (g >= 61 && g <= 65); }
 int & q8_wrk_geo(int T) {
-    static int v[5] = {0, 61, 61, 61, 61};
+    static int v[9] = {0, 61, 61, 61, 61, 61, 61, 61, 61};
     static const bool init = [] {
         if (const char * e = getenv("P100E_MV_Q8_WRK")) {
             long g[3] = {0, 0, 0};
@@ -226,7 +231,7 @@ int & q8_wrk_geo(int T) {
                 p = end + 1;
             }
             if (ok) {
-                for (int t = 2; t <= 4; ++t) v[t] = (int) (n == 1 ? g[0] : g[t - 2]);
+                for (int t = 2; t <= 8; ++t) v[t] = (int) (n == 1 ? g[0] : g[std::min(t - 2, 2)]);
             } else {
                 fprintf(stderr, "p100e: P100E_MV_Q8_WRK=%s ignored (G or G2,G3,G4; G = 0 or 61..65), keeping 61\n", e);
             }
@@ -240,12 +245,12 @@ int & q8_wrk_geo(int T) {
         return true;
     }();
     (void) init;
-    return v[T >= 1 && T <= 4 ? T : 0];
+    return v[T >= 1 && T <= 8 ? T : 0];
 }
 
 bool launch_q8_wrk(int geo, const char * w, const float * x, const mv_dst & d, int T, int nb, int n_out, int rb, cudaStream_t s) {
     // n_in % 512 == 0: whole 32-chunk steps (no lane predicates); 16-byte rows and x for the vector loads
-    if (T < 1 || T > 4 || (2*nb) % 32 != 0 || rb % 16 != 0 || ((uintptr_t) x) % 16 != 0 || n_out < 1) return false;
+    if (T < 1 || T > 8 || (2*nb) % 32 != 0 || rb % 16 != 0 || ((uintptr_t) x) % 16 != 0 || n_out < 1) return false;
     switch (geo) {
 #define X(ID, NW, RW, SB, MINB, MAXT) case ID: return q8k_launch<NW, RW, SB, MINB, MAXT>(w, x, d, T, nb, n_out, rb, s);
         Q8K_GEOS(X)

@@ -665,7 +665,7 @@ void matvec(const packed_weight & w, const float * x, float * y, int T, void * s
     }
     if (w.layout == LAYOUT_Q8R) {
         // P100E_MV_Q8_HCS: the hc-down shape on q8_hcs, x staged per K phase (same bits as q8_wrm / q8_wr)
-        if (mv_tune.q8_hcs > 0 && mv_tune.variant >= 0 && T <= 4 && (T >= (mv_tune.q8_hcs_t1 != 0 ? 1 : mv_tune.q8_hcs_tmin)) && w.n_in >= 8192 && w.n_out <= 512 &&
+        if (mv_tune.q8_hcs > 0 && mv_tune.variant >= 0 && T <= 8 && (T >= (mv_tune.q8_hcs_t1 != 0 ? 1 : mv_tune.q8_hcs_tmin)) && w.n_in >= 8192 && w.n_out <= 512 &&
             launch_q8_hcs(wd, x, mv_dst_one(y, (int) w.n_out), T, w.n_in, w.n_out, rb, mv_tune.q8_hcs, s)) return;
         // P100E_MV_Q8_T1 (mv_tune.q8_t1): T = 1 on q8_wrm (same bits as q8_wr: lane-strided chunks, the same fma chain and
         // xor tree), U chunk steps of loads in flight and more blocks for the 320-row hc down (q8_wr nw8 rw2: 20 blocks)

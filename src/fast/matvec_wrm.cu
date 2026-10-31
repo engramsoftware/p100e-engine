@@ -328,7 +328,7 @@ static bool q8m_launch(const char * w, const float * x, const mv_dst & d, int T,
 
 // default q8 geometry (P100 sweep)
 static int q8m_default_geo(int64_t n_in, int64_t n_out, int T) {
-    if (mv_tune.q8_hc != 0 && mv_tune.q8_hc_geo > 0 && n_in >= 8192 && n_out <= 512 && T <= 4) return mv_tune.q8_hc_geo;   // P100E_MV_Q8_HC (same bits)
+    if (mv_tune.q8_hc != 0 && mv_tune.q8_hc_geo > 0 && n_in >= 8192 && n_out <= 512 && T <= 8) return mv_tune.q8_hc_geo;   // P100E_MV_Q8_HC (same bits)
     // the f32 activation reads (through L1/L2) dominate, more rows per warp share them
     // (512-row attn_k at T = 2 / 3 / 4: q8_wrt 25.7 / 34.0 / 40.3 us, nw2 rw3 u2 18.1 / 21.8 / 28.4 us);
     // tiny shards: one warp per row, 4 chunk steps of loads in flight
@@ -368,7 +368,7 @@ bool launch_q8_wrm(const char * w, const float * x, const mv_dst & d, int T, int
     // the big shards q8_wrs does not take (the T columns do not fit in 48 KB): the K-phased q8_wrk (matvec_q8wrk.cu;
     // P100E_MV_Q8_WRK, per T, default 61; 0 = off). Only above 2048 rows (the T = 1 "big" rule, default_t1_variant): persistent blocks of
     // 16 warps x 2 rows would leave most SMs idle on the 512-row attn_k / attn_v shards, which keep q8_wrm (geo 43)
-    if (g < 51 && mv_tune.q8_wrs > 0 && T >= 2 && T <= 4 && n_out > 2048 && q8_wrk_geo(T) > 0 &&
+    if (g < 51 && mv_tune.q8_wrs > 0 && T >= 2 && T <= 8 && n_out > 2048 && q8_wrk_geo(T) > 0 &&
         launch_q8_wrk(q8_wrk_geo(T), w, x, d, T, nb, no, rb, s)) return true;
     return q8m_run(g, w, x, d, T, nb, (int) n_in, no, rb, s);
 }
@@ -449,22 +449,35 @@ q8_hcs(const char * __restrict__ w, const float * __restrict__ x, const mv_dst d
 #define Q8HCS_GEOS(X) \
     X(1, 4, 1, 128) X(2, 8, 1, 128) X(3, 4, 2, 128) X(4, 2, 1, 128) X(5, 2, 2, 128) X(6, 4, 1, 64) X(7, 8, 1, 64) \
     X(8, 8, 2, 64) X(9, 4, 2, 64) X(10, 2, 1, 64) X(11, 1, 1, 128) X(12, 16, 1, 64) X(13, 8, 2, 128) X(14, 4, 4, 64)
+template <int NW, int RW, int T, int P>
+static bool q8hcs_call(const char * w, const float * x, const mv_dst & d, int nb, int n_in, int n_out, int rb, cudaStream_t s) {
+    if constexpr (RW*T <= 32 && (size_t) T*4*P*16 <= 48*1024) {
+        const dim3 grid((n_out + NW*RW - 1)/(NW*RW)), blk(WARP_SIZE, NW);
+        q8_hcs<NW, RW, T, P><<<grid, blk, 0, s>>>(w, x, d, nb, n_in, n_out, rb);
+        return true;
+    } else {
+        (void) w; (void) x; (void) d; (void) nb; (void) n_in; (void) n_out; (void) rb; (void) s;
+        return false;
+    }
+}
 template <int NW, int RW, int P>
 static bool q8hcs_launch(const char * w, const float * x, const mv_dst & d, int T, int nb, int n_in, int n_out, int rb, cudaStream_t s) {
-    const dim3 grid((n_out + NW*RW - 1)/(NW*RW)), blk(WARP_SIZE, NW);
-    if (RW*T > 32) return false;
     switch (T) {
-        case 1: q8_hcs<NW, RW, 1, P><<<grid, blk, 0, s>>>(w, x, d, nb, n_in, n_out, rb); return true;
-        case 2: q8_hcs<NW, RW, 2, P><<<grid, blk, 0, s>>>(w, x, d, nb, n_in, n_out, rb); return true;
-        case 3: q8_hcs<NW, RW, 3, P><<<grid, blk, 0, s>>>(w, x, d, nb, n_in, n_out, rb); return true;
-        case 4: q8_hcs<NW, RW, 4, P><<<grid, blk, 0, s>>>(w, x, d, nb, n_in, n_out, rb); return true;
+        case 1: return q8hcs_call<NW, RW, 1, P>(w, x, d, nb, n_in, n_out, rb, s);
+        case 2: return q8hcs_call<NW, RW, 2, P>(w, x, d, nb, n_in, n_out, rb, s);
+        case 3: return q8hcs_call<NW, RW, 3, P>(w, x, d, nb, n_in, n_out, rb, s);
+        case 4: return q8hcs_call<NW, RW, 4, P>(w, x, d, nb, n_in, n_out, rb, s);
+        case 5: return q8hcs_call<NW, RW, 5, P>(w, x, d, nb, n_in, n_out, rb, s);
+        case 6: return q8hcs_call<NW, RW, 6, P>(w, x, d, nb, n_in, n_out, rb, s);
+        case 7: return q8hcs_call<NW, RW, 7, P>(w, x, d, nb, n_in, n_out, rb, s);
+        case 8: return q8hcs_call<NW, RW, 8, P>(w, x, d, nb, n_in, n_out, rb, s);
         default: return false;
     }
 }
 bool launch_q8_hcs(const char * w, const float * x, const mv_dst & d, int T, int64_t n_in, int64_t n_out, size_t row_bytes,
                    int geo, cudaStream_t s) {
     const int nb = (int) (n_in/32), no = (int) n_out, rb = (int) row_bytes;
-    if (T < 1 || T > 4 || n_in % 256 != 0 || row_bytes % 16 != 0 || ((uintptr_t) x) % 16 != 0) return false;
+    if (T < 1 || T > 8 || n_in % 256 != 0 || row_bytes % 16 != 0 || ((uintptr_t) x) % 16 != 0) return false;
     switch (geo) {
 #define X(ID, NW, RW, P) case ID: return q8hcs_launch<NW, RW, P>(w, x, d, T, nb, (int) n_in, no, rb, s);
         Q8HCS_GEOS(X)

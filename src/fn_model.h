@@ -436,6 +436,7 @@ private:
     };
     struct rank_state {
         int dev = 0;
+        bool has_tc = false;   // cc >= 7.0 (Ampere/Turing Tensor Cores for prefill GEMM; false on Pascal sm_60)
         int Hr = 0, HKVr = 0, HKr = 0, HVr = 0, CONVr = 0, h0 = 0, hkv0 = 0, hk0 = 0, hv0 = 0;   // this rank's head counts / first heads (tp)
         cudaStream_t s = nullptr;
         cublasHandle_t cb = nullptr;
@@ -669,6 +670,7 @@ private:
     // pinned mapped host memory, on by default (P100E_FN_AR_FLAG=0 or P100E_FN_AR_HOST=0: the old staged copy), and
     // the eager allreduce (T <= 8) uses it too (ar_eager_on)
     bool ar_host_ = false;
+    int ar_max_t_ = 8;
     bool ar_eager_on(int T);
     void ar_init();
     bool ar_flag_on(int il, int T);   // P100E_FN_AR_CTL=<file> (A/B): 0 / 1 from the file at each forward's first layer
