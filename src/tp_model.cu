@@ -917,7 +917,7 @@ void tp_model::upload(int r, const std::string & name, host_slice && hs) {
     if (use_fast_ && fast::has_fast_path(w.type)) {
         w.pk = fast::pack_weight(w.type, w.d, w.n_in, w.n_out, rk_[r].s, w.row_bytes);
         CK(cudaStreamSynchronize(rk_[r].s));
-        w.packed = w.pk.layout != fast::LAYOUT_RAW && w.pk.layout != fast::LAYOUT_KQRAW && w.pk.layout != fast::LAYOUT_IQ1S && w.pk.layout != fast::LAYOUT_IQ1M;
+        w.packed = w.pk.layout != fast::LAYOUT_RAW && w.pk.layout != fast::LAYOUT_KQRAW && w.pk.layout != fast::LAYOUT_IQ4XS && w.pk.layout != fast::LAYOUT_IQ1S && w.pk.layout != fast::LAYOUT_IQ1M;
         if (w.pk.stride && (!w.packed || !w.pk.bytes))   // a padded weight must pack (pack_row_stride matched the packer)
             throw std::runtime_error(name + ": padded rows were not packed (layout " + std::to_string(w.pk.layout) + ")");
         const size_t need = fast::matvec_scratch_bytes(w.n_in, 8);
@@ -1008,7 +1008,7 @@ std::vector<mv_launch> tp_model::load_set(int r, const std::vector<set_part> & p
         CK(cudaDeviceSynchronize());
         own.pk = fast::pack_weight(own.type, own.d, own.n_in, own.n_out, S.s, own.row_bytes);
         CK(cudaStreamSynchronize(S.s));
-        own.packed = own.pk.layout != fast::LAYOUT_RAW && own.pk.layout != fast::LAYOUT_KQRAW && own.pk.layout != fast::LAYOUT_IQ1S && own.pk.layout != fast::LAYOUT_IQ1M;
+        own.packed = own.pk.layout != fast::LAYOUT_RAW && own.pk.layout != fast::LAYOUT_KQRAW && own.pk.layout != fast::LAYOUT_IQ4XS && own.pk.layout != fast::LAYOUT_IQ1S && own.pk.layout != fast::LAYOUT_IQ1M;
         if (own.pk.stride && (!own.packed || !own.pk.bytes))
             throw std::runtime_error(parts[g[0]].name + ": padded concatenated rows were not packed");
         const size_t need = fast::matvec_scratch_bytes(own.n_in, 8);

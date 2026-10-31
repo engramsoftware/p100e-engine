@@ -6,6 +6,7 @@
 //   gate / up: q4kr (Q4_K), iq2sr (IQ2_S), q4r (Q4_0), iq2xxsr / iq2xsr (IQ2_XXS / IQ2_XS), iq3xxsr / iq3sr (IQ3_XXS / IQ3_S);
 //   down: q4r (Q4_0), q20 (Q2_0, raw GGUF blocks), iq4nl (IQ4_NL, raw GGUF blocks);
 //   both: q8r (Q8_0, [qs plane][d plane]); q6r2 / q6r3 (Q6_K), q5kr (Q5_K)
+//         and IQ4_XS (raw GGUF blocks, int16 activations)
 // The layouts are per-row byte permutations of the GGUF rows (src/fast/matvec_pack_body.inc, matvec_iq2r.cu), so no
 // second copy of the experts is needed and the GPU fallback keeps reading the same bytes.
 //
@@ -57,6 +58,7 @@ enum { FNCPU_Q4R = 1, FNCPU_Q4KR = 2, FNCPU_IQ2SR = 14, FNCPU_Q20 = 18,
        // Q8_0 experts (Qwen4-35B-A3B Q8_0), gate / up and down: q8r = [qs plane][d plane] (q8r_convert).
        // A weight layout only: unrelated to P100E_FN_CPU_Q8 (int8 activations), which never applies to q8r jobs
        FNCPU_Q8R = 5,
+       FNCPU_IQ4XS = 50,   // raw 136-byte superblocks, distinct from other KQRAW types
        // Qwen4-35B-A3B UD-Q6_K experts, gate / up and down: Q6_K as q6r3 (row bytes % 8 == 0, n_in 2048)
        // or q6r2 (n_in 512: 420-byte rows), Q5_K as q5kr (fast::pack_weight defaults). The q6x / q5x in-place re-orders
        // (P100E_Q6_REPACK=1, P100E_MV_Q5K_H16=2) change the bytes: supports() refuses those layouts while they are set

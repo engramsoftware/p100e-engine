@@ -273,7 +273,7 @@ packed_weight pack_weight(uint32_t type, void * d_raw, int64_t n_in, int64_t n_o
             break;
         // q5kr: packed_to_f16 stages two copies of a row in shared memory (2*rb <= 48 KiB), else the raw kq kernel
         case GGML_TYPE_Q5_K: if (common && rb % 8 == 0) layout = old_layouts || 2*rb > 48*1024 ? LAYOUT_KQRAW : LAYOUT_Q5KR; break;
-        case GGML_TYPE_IQ4_XS: if (common && rb % 8 == 0) layout = LAYOUT_KQRAW; break;
+        case GGML_TYPE_IQ4_XS: if (common && rb % 8 == 0) layout = LAYOUT_IQ4XS; break;
         // Q4_1: raw blocks, the fork's a16 HFMA2 GEMV (matvec_q41.cu); 4 rows per CUDA block
         case GGML_TYPE_Q4_1:
             if (q41_on() && n_in % 32 == 0 && n_out % 4 == 0 && rb % 4 == 0 && ((uintptr_t) d_raw) % 4 == 0) layout = LAYOUT_KQRAW;
@@ -281,7 +281,7 @@ packed_weight pack_weight(uint32_t type, void * d_raw, int64_t n_in, int64_t n_o
         case GGML_TYPE_Q8_0: if (n_in % 256 == 0 && rb <= 48*1024 && ((uintptr_t) d_raw) % 16 == 0) layout = LAYOUT_Q8R; break;
         default: break;
     }
-    if (layout != LAYOUT_RAW && layout != LAYOUT_KQRAW && layout != LAYOUT_IQ1S && layout != LAYOUT_IQ1M && layout != LAYOUT_Q10 && layout != LAYOUT_Q20 && layout != LAYOUT_IQ4NL) {
+    if (layout != LAYOUT_RAW && layout != LAYOUT_KQRAW && layout != LAYOUT_IQ4XS && layout != LAYOUT_IQ1S && layout != LAYOUT_IQ1M && layout != LAYOUT_Q10 && layout != LAYOUT_Q20 && layout != LAYOUT_IQ4NL) {
         // repack_launch reports failure through cudaGetLastError() after its in-place kernels ran, so an error some
         // earlier call left pending would label repacked bytes RAW (garbage rows on the slow generic kernel: the second
         // tp_model in a process). Clear it first and say so. (A sticky error stays: then the kernels do not
@@ -326,7 +326,8 @@ const char * kernel_name(const packed_weight & w) {
         case LAYOUT_Q6R3:  return "q6r3";
         case LAYOUT_Q5KR:  return "q5kr";
         case LAYOUT_Q8R:   return "q8r";
-        case LAYOUT_KQRAW: return w.type == GGML_TYPE_IQ4_XS ? (iq4xs_wrm_on() && mv_tune.variant >= 0 ? "iq4xs-wrm" : "kq-iq4xs") : w.type == GGML_TYPE_Q4_1 ? (q41_wrm_on() && mv_tune.variant >= 0 ? "q41-wrm" : "q41-a16") : "kq-q5k";
+        case LAYOUT_IQ4XS:
+            case LAYOUT_KQRAW: return w.type == GGML_TYPE_IQ4_XS ? (iq4xs_wrm_on() && mv_tune.variant >= 0 ? "iq4xs-wrm" : "kq-iq4xs") : w.type == GGML_TYPE_Q4_1 ? (q41_wrm_on() && mv_tune.variant >= 0 ? "q41-wrm" : "q41-a16") : "kq-q5k";
         default:           return w.type == GGML_TYPE_F32 || w.type == GGML_TYPE_F16 || w.type == GGML_TYPE_BF16 ? "float" : "generic";
     }
 }
@@ -548,7 +549,7 @@ static void a16_gemv(const packed_weight & w, const half2 * aq, const half2 * ad
         launch_q41(wd, args(0), T, s);
         return;
     }
-    if (w.layout == LAYOUT_KQRAW && w.type == GGML_TYPE_IQ4_XS && mv_tune.variant >= 0 && iq4xs_wrm_on() &&
+    if ((w.layout == LAYOUT_IQ4XS || w.layout == LAYOUT_KQRAW) && w.type == GGML_TYPE_IQ4_XS && mv_tune.variant >= 0 && iq4xs_wrm_on() &&
         wrm_run_iq4xs(wd, args(0), T, mv_tune.wrm_geo, mv_tune.wrm_kpg, s)) return;   // every T, T-invariant
     const int maxc = w.layout == LAYOUT_Q4R ? 8 : 4;
     for (int c0 = 0; c0 < T; c0 += maxc) {
@@ -570,6 +571,7 @@ static void a16_gemv(const packed_weight & w, const half2 * aq, const half2 * ad
             case LAYOUT_IQ3XXSR: launch_iq3r(false, wd, a, nc, s); break;
             case LAYOUT_IQ3SR: launch_iq3r(true, wd, a, nc, s); break;
             case LAYOUT_Q6R2:  launch_q6r2(wd, a, nc, rb % 16 == 0 ? 16 : rb % 8 == 0 ? 8 : 4, s); break;
+            case LAYOUT_IQ4XS:
             case LAYOUT_KQRAW:
                 if (w.type == GGML_TYPE_IQ4_XS) launch_iq4xs(wd, a, nc, s); else launch_q5k(wd, a, nc, s);
                 break;

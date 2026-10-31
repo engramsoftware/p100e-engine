@@ -111,6 +111,16 @@ if(MSVC)
 else()
     target_compile_options(p100e-fn-cpu-pool-bench PRIVATE -mavx2 -mfma -mf16c)
 endif()
+# Include the private AVX2 dot implementation in this standalone numerical test.
+add_executable(p100e-fn-iq4xs-cpu-test tests/fn_iq4xs_cpu_test.cpp)
+target_include_directories(p100e-fn-iq4xs-cpu-test PRIVATE src third_party/ggml)
+target_link_libraries(p100e-fn-iq4xs-cpu-test Threads::Threads)
+if(MSVC)
+    target_compile_options(p100e-fn-iq4xs-cpu-test PRIVATE /arch:AVX2)
+else()
+    target_compile_options(p100e-fn-iq4xs-cpu-test PRIVATE -mavx2 -mfma -mf16c)
+endif()
+
 # bit identity of the pool vs its reference copy (tests/ref), q8r accuracy, reference vs current speed
 add_executable(p100e-fn-cpu-pool-ident-test tests/fn_cpu_pool_ident_test.cpp src/fn_cpu_pool.cpp tests/ref/fn_cpu_pool_ref_wrap.cpp)
 target_include_directories(p100e-fn-cpu-pool-ident-test PRIVATE src third_party/ggml)

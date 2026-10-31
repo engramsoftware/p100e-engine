@@ -735,13 +735,14 @@ void packed_to_f16(const packed_weight & w, int64_t row0, int64_t nrows, half * 
         if (e != cudaSuccess) throw std::runtime_error(std::string("fast::packed_to_f16 (iq2r): ") + cudaGetErrorString(e));
         return;
     }
-    if (impl == UNPACK_DIRECT && w.layout != LAYOUT_RAW && w.layout != LAYOUT_KQRAW && w.layout != LAYOUT_IQ1S && w.layout != LAYOUT_IQ1M && w.layout != LAYOUT_Q10 && w.layout != LAYOUT_Q20 && w.layout != LAYOUT_IQ4NL && launch_direct(w, row0, nrows, dst, rb, s)) {
+    if (impl == UNPACK_DIRECT && w.layout != LAYOUT_RAW && w.layout != LAYOUT_KQRAW && w.layout != LAYOUT_IQ4XS && w.layout != LAYOUT_IQ1S && w.layout != LAYOUT_IQ1M && w.layout != LAYOUT_Q10 && w.layout != LAYOUT_Q20 && w.layout != LAYOUT_IQ4NL && launch_direct(w, row0, nrows, dst, rb, s)) {
         const cudaError_t e = cudaGetLastError();
         if (e != cudaSuccess) throw std::runtime_error(std::string("fast::packed_to_f16 (direct): ") + cudaGetErrorString(e));
         return;
     }
     switch (w.layout) {
         case LAYOUT_RAW:
+        case LAYOUT_IQ4XS:
         case LAYOUT_KQRAW:
         case LAYOUT_Q10:
         case LAYOUT_Q20:

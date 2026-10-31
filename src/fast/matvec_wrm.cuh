@@ -42,8 +42,7 @@ static __device__ __forceinline__ const char * wrm_pin(const char * p) {   // op
 // false = the non-streamed body that holds all NC columns' activation chunks (mv_tune.wrm_wstream = 0,
 // P100E_MV_WRM_WSTREAM=0: the Flash-Next kernels of before the main merge). Same HFMA2 order per (row, column): same bits.
 template <class D, int NW, int RW, int NC, int MODE, int NS, bool PF, int RR = 1, bool WS = true>
-static __global__ void __launch_bounds__(WARP_SIZE*NW, 1)
-mv_wrm(const char * __restrict__ vx, const half2 * __restrict__ aq, const half2 * __restrict__ ads, const mv_dst dst,
+static __device__ __forceinline__ void mv_wrm_body(const char * __restrict__ vx, const half2 * __restrict__ aq, const half2 * __restrict__ ads, const mv_dst dst,
        const int ngroups, const int nrows, const int row_bytes, const int kpg) {
     constexpr int NST = MODE == 0 ? 0 : MODE == 3 ? NS : NC;   // staged columns
     constexpr int S = wrm_rec<NST>::S;
@@ -244,6 +243,12 @@ mv_wrm(const char * __restrict__ vx, const half2 * __restrict__ aq, const half2 
             }
         }
     }
+}
+
+template <class D, int NW, int RW, int NC, int MODE, int NS, bool PF, int RR = 1, bool WS = true>
+static __global__ void __launch_bounds__(WARP_SIZE*NW, 1)
+mv_wrm(const char * vx, const half2 * aq, const half2 * ads, mv_dst dst, int ng, int rows, int rb, int kpg) {
+    mv_wrm_body<D, NW, RW, NC, MODE, NS, PF, RR, WS>(vx, aq, ads, dst, ng, rows, rb, kpg);
 }
 
 // one launch of NC columns. kpg: groups per K phase (MODE 2), 0 = the largest multiple of 32 that fits, split evenly

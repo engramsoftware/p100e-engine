@@ -5,6 +5,7 @@ add_library(p100e_fast_matvec STATIC
     src/fast/matvec_q4r.cu
     src/fast/matvec_q8r_grouped.cu
     src/fast/matvec_q5kr_grouped.cu
+    src/fast/matvec_iq4xs_grouped.cu
     src/fast/matvec_q6r_grouped.cu
     src/fast/matvec_q4kr.cu
     src/fast/matvec_q3r.cu
@@ -52,6 +53,9 @@ target_link_libraries(p100e-fast-moe-gemv-test p100e_fast_matvec p100e_core)
 # grouped Q8R expert GEMV (Qwen4-35B-A3B Q8_0 experts): nc identity, fp64 error vs q4r, device / mapped GB/s
 add_executable(p100e-fast-q8r-grouped-test tests/fast_q8r_grouped_test.cu)
 target_link_libraries(p100e-fast-q8r-grouped-test p100e_fast_matvec)
+add_executable(p100e-fast-iq4xs-grouped-test tests/fast_iq4xs_grouped_test.cu)
+target_link_libraries(p100e-fast-iq4xs-grouped-test p100e_fast_matvec)
+
 # grouped Q5KR expert GEMV (Qwen4-35B-A3B UD-Q6_K Q5_K gate / up experts): nc identity, fp64 error, device / mapped GB/s
 add_executable(p100e-fast-q5kr-grouped-test tests/fast_q5kr_grouped_test.cu)
 target_link_libraries(p100e-fast-q5kr-grouped-test p100e_fast_matvec)

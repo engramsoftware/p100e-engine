@@ -84,6 +84,7 @@ void launch_q4r_grouped_nc  (const mv_group * tab, int G, const a16_args & a, in
 void launch_q8r_grouped_nc  (const mv_group * tab, int G, const a16_args & a, int nc, cudaStream_t s);
 // Q5_K q5kr layout (LAYOUT_Q5KR, not q5x; matvec_q5kr_grouped.cu): nc 1..8, every column bitwise the nc = 1 launch;
 // nrows any, the q5kr row (176 B per 256 values, rb % 8 == 0); device or mapped host weights
+void launch_iq4xs_grouped_nc(const mv_group * tab, int G, const a16_args & a, int nc, cudaStream_t s);
 void launch_q5kr_grouped_nc (const mv_group * tab, int G, const a16_args & a, int nc, cudaStream_t s);
 // Q6_K q6r2 / q6r3 layouts (matvec_q6r_grouped.cu): nc 1..8, every column bitwise the nc = 1 launch and the dense GEMV;
 // q6r_grouped_ok = the shapes / bytes they read (q6r2 4-byte, q6r3 8-byte aligned rows; not q6x); abort otherwise

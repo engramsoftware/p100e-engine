@@ -1,7 +1,7 @@
 // p100e fast: dec_iq4xs, the IQ4_XS decoder of the warp-rows multi-column kernel mv_wrm (matvec_wrm.cuh),
 // behind P100E_MV_IQ4XS_WRM (matvec.cu routes it, docs/FLAGS.md).
 //
-// Weights: the untouched GGUF block_iq4_xs rows (LAYOUT_KQRAW, no repack): a 136-byte super-block of 256 values =
+// Weights: the untouched GGUF block_iq4_xs rows (LAYOUT_IQ4XS, no repack): a 136-byte super-block of 256 values =
 // [d f16][scales_h u16][scales_l 4 B][qs 128 B]; sub-block (= a16 group) g of super-block sb is qs bytes 16g..16g+15,
 // byte j = idx(v[j]) | idx(v[j + 16]) << 4, value = d * (ls - 32) * kvalues_iq4nl[idx],
 // ls = ((scales_l[g/2] >> 4(g & 1)) & 15) | (((scales_h >> 2g) & 3) << 4). Group t of a row (sb = t >> 3, g = t & 7)

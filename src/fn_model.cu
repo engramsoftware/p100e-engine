@@ -398,7 +398,8 @@ static void dequant_f32(uint32_t type, const void * src, float * dst, int64_t n,
 static_assert(FNCPU_Q4R == fast::LAYOUT_Q4R && FNCPU_Q4KR == fast::LAYOUT_Q4KR && FNCPU_IQ2SR == fast::LAYOUT_IQ2SR && FNCPU_Q20 == fast::LAYOUT_Q20 &&
               FNCPU_IQ2XXSR == fast::LAYOUT_IQ2XXSR && FNCPU_IQ2XSR == fast::LAYOUT_IQ2XSR && FNCPU_IQ3XXSR == fast::LAYOUT_IQ3XXSR &&
               FNCPU_IQ3SR == fast::LAYOUT_IQ3SR && FNCPU_IQ4NL == fast::LAYOUT_IQ4NL && FNCPU_Q8R == fast::LAYOUT_Q8R &&
-              FNCPU_Q6R2 == fast::LAYOUT_Q6R2 && FNCPU_Q6R3 == fast::LAYOUT_Q6R3 && FNCPU_Q5KR == fast::LAYOUT_Q5KR,
+              FNCPU_Q6R2 == fast::LAYOUT_Q6R2 && FNCPU_Q6R3 == fast::LAYOUT_Q6R3 && FNCPU_Q5KR == fast::LAYOUT_Q5KR &&
+              FNCPU_IQ4XS == fast::LAYOUT_IQ4XS,
               "fn_cpu_pool layout ids");
 struct fn_model::cpu_moe {
     std::unique_ptr<fn_cpu_pool> pool;
@@ -3285,12 +3286,12 @@ static bool grouped_layout(int layout) {
            layout == fast::LAYOUT_IQ2SR || layout == fast::LAYOUT_IQ2XXSR || layout == fast::LAYOUT_IQ2XSR ||
            layout == fast::LAYOUT_IQ3XXSR || layout == fast::LAYOUT_IQ3SR || layout == fast::LAYOUT_IQ4NL ||
            layout == fast::LAYOUT_Q8R ||   // Qwen4-35B-A3B Q8_0 experts (matvec_q8r_grouped.cu)
-           layout == fast::LAYOUT_Q6R2 || layout == fast::LAYOUT_Q6R3 || layout == fast::LAYOUT_Q5KR;   // Qwen4 UD-Q6_K (matvec_q6r_grouped.cu, matvec_q5kr_grouped.cu)
+           layout == fast::LAYOUT_Q6R2 || layout == fast::LAYOUT_Q6R3 || layout == fast::LAYOUT_Q5KR || layout == fast::LAYOUT_IQ4XS;   // Qwen4 UD-Q6_K (matvec_q6r_grouped.cu, matvec_q5kr_grouped.cu)
 }
 static bool grouped_nc_layout(int layout) {   // layouts whose grouped kernel takes NC = 4 columns per group
     return layout == fast::LAYOUT_Q4KR || layout == fast::LAYOUT_Q4R || layout == fast::LAYOUT_IQ2SR ||
            layout == fast::LAYOUT_IQ2XXSR || layout == fast::LAYOUT_IQ2XSR || layout == fast::LAYOUT_IQ3XXSR || layout == fast::LAYOUT_IQ3SR ||
-           layout == fast::LAYOUT_Q8R || layout == fast::LAYOUT_Q6R2 || layout == fast::LAYOUT_Q6R3 || layout == fast::LAYOUT_Q5KR;
+           layout == fast::LAYOUT_Q8R || layout == fast::LAYOUT_Q6R2 || layout == fast::LAYOUT_Q6R3 || layout == fast::LAYOUT_Q5KR || layout == fast::LAYOUT_IQ4XS;
 }
 static void launch_grouped(int layout, const fast::mv_group * tab, int G, const fast::a16_args & a, cudaStream_t s, int nc = 1) {
     if (G <= 0) return;
@@ -3305,6 +3306,7 @@ static void launch_grouped(int layout, const fast::mv_group * tab, int G, const 
         case fast::LAYOUT_Q8R:     fast::launch_q8r_grouped_nc(tab, G, a, nc, s); break;
         case fast::LAYOUT_Q6R2:    fast::launch_q6r2_grouped_nc(tab, G, a, nc, s); break;
         case fast::LAYOUT_Q6R3:    fast::launch_q6r3_grouped_nc(tab, G, a, nc, s); break;
+        case fast::LAYOUT_IQ4XS:   fast::launch_iq4xs_grouped_nc(tab, G, a, nc, s); break;
         case fast::LAYOUT_Q5KR:    fast::launch_q5kr_grouped_nc(tab, G, a, nc, s); break;
         case fast::LAYOUT_IQ4NL:   fast::launch_iq4nl_grouped(tab, G, a, s); break;
         case fast::LAYOUT_Q10:   fast::launch_q10_grouped(tab, G, a, s); break;

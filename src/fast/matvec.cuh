@@ -14,7 +14,8 @@ enum layout_t : int {
     LAYOUT_Q3R  = 3,   // Q3_K  [A,B,H words][scales][d]
     LAYOUT_Q6R2 = 4,   // Q6_K  [ql2][qh2][scales][d]
     LAYOUT_Q8R  = 5,   // Q8_0  [qs plane][d plane]
-    LAYOUT_KQRAW = 6,  // Q5_K / IQ4_XS: untouched GGUF bytes, fast a16 kernel
+    LAYOUT_IQ4XS = 50, // raw 136-byte blocks, distinct for type-safe grouped expert dispatch
+    LAYOUT_KQRAW = 6,  // Q5_K / Q4_1: untouched GGUF bytes, fast a16 kernel
     LAYOUT_Q6R3 = 7,   // Q6_K  q6r2 planes, qh2 bits re-ordered for a 2-op decode per half2 (matvec_pack_body.inc)
     LAYOUT_Q5KR = 8,   // Q5_K  [qs plane, Q4_0 nibble order][qh plane, 1 u32 per group][header plane]
     LAYOUT_IQ1S = 10,  // IQ1_S untouched GGUF bytes, a16 GEMV with the 2048-entry grid in shared memory (matvec_iq1.cu)

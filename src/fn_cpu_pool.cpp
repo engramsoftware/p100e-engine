@@ -377,6 +377,31 @@ void dot_iq4nl(const uint8_t * row, int n_in, const q8g * const * a, const float
     finish_rows<NT>(acc, out);
 }
 
+// IQ4_XS: eight groups of 32 values per raw superblock. The 6-bit scale
+// is biased by 32. Apply it in float after the unscaled integer dot.
+template <int NT>
+void dot_iq4xs(const uint8_t * row, int n_in, const q8g * const * a, float * out) {
+    static_assert(sizeof(block_iq4_xs) == 136, "IQ4_XS block layout");
+    const __m128i kv = _mm_loadu_si128((const __m128i *) kvalues_iq4nl);
+    const __m128i m4 = _mm_set1_epi8(0x0F);
+    __m256 acc[NT];
+    for (int t = 0; t < NT; ++t) acc[t] = _mm256_setzero_ps();
+    for (int b = 0; b < n_in / 256; ++b) {
+        const uint8_t * blk = row + sizeof(block_iq4_xs) * b;
+        const float d = h2f(blk);
+        const int high = blk[2] | (blk[3] << 8);
+        for (int g = 0; g < 8; ++g) {
+            const int low = (blk[4 + g/2] >> (4 * (g & 1))) & 15;
+            const int scale = (low | (((high >> (2*g)) & 3) << 4)) - 32;
+            const __m128i raw = _mm_loadu_si128((const __m128i *) (blk + 8 + 16*g));
+            const __m256i wlo = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(kv, _mm_and_si128(raw, m4)));
+            const __m256i whi = _mm256_cvtepi8_epi16(_mm_shuffle_epi8(kv, _mm_and_si128(_mm_srli_epi16(raw, 4), m4)));
+            grp_rows<NT>(acc, wlo, whi, a, 8*b + g, d * scale);
+        }
+    }
+    finish_rows<NT>(acc, out);
+}
+
 // q8r (Q8_0 repacked, fast::LAYOUT_Q8R / q8r_convert in src/fast/matvec.cu): [qs plane 32 B x nb]
 // [d plane 2 B x nb], value = q * d (q int8). The int8 codes widen to int16 (|q a| <= 128 * 32767: the pair sums are
 // exact int32), so the numerics are the int16 per-32 ones of the other layouts.
@@ -513,6 +538,7 @@ FNCPU_INLINE void dot_any(int lay, const uint8_t * row, int n_in, const q8g * co
         case FNCPU_IQ3XXSR: dot_iq3xxsr<NT>(row, n_in, a, adT, asT, out); break;
         case FNCPU_IQ3SR:   dot_iq3sr<NT>(row, n_in, a, adT, asT, out); break;
         case FNCPU_IQ4NL:   dot_iq4nl<NT>(row, n_in, a, adT, asT, out); break;
+        case FNCPU_IQ4XS:   dot_iq4xs<NT>(row, n_in, a, out); break;
         case FNCPU_Q8R:     dot_q8r<NT>(row, n_in, a, adT, asT, out); break;
         case FNCPU_Q6R2:    dot_q6r<NT, false>(row, n_in, a, adT, asT, out); break;
         case FNCPU_Q6R3:    dot_q6r<NT, true>(row, n_in, a, adT, asT, out); break;
@@ -1029,7 +1055,8 @@ bool fn_cpu_pool::supports(int lay_gu, int lay_d) {
                     lay_gu == FNCPU_IQ2XXSR || lay_gu == FNCPU_IQ2XSR || lay_gu == FNCPU_IQ3XXSR || lay_gu == FNCPU_IQ3SR ||
                     lay_gu == FNCPU_Q8R ||
                     q6q5_ok(lay_gu);
-    return gu && (lay_d == FNCPU_Q4R || lay_d == FNCPU_Q20 || lay_d == FNCPU_IQ4NL || lay_d == FNCPU_Q8R || q6q5_ok(lay_d));
+    return (gu || lay_gu == FNCPU_IQ4XS) && (lay_d == FNCPU_Q4R || lay_d == FNCPU_Q20 ||
+            lay_d == FNCPU_IQ4NL || lay_d == FNCPU_IQ4XS || lay_d == FNCPU_Q8R || q6q5_ok(lay_d));
 }
 
 // state word: generation << 32 | participants inside. Odd generation = a job is open.
