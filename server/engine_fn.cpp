@@ -877,9 +877,31 @@ public:
                 m_->df2_commit(N - (int) step_.size(), (int) step_.size());
             }
             const int k = std::min({k_max, p_.mtp_k, arm_k_, 7});
+            // Try an exact prompt match before running DFlash2. Verify either proposal normally.
+            if (lk_max_ > 0 && k > 0) {
+                lk_.sync(toks_, lk_valid_);
+                lk_valid_ = toks_.size();
+                int m = 0;
+                const int cap = std::min({k_max, lk_max_, 7});
+                const int np = lk_.propose(next, cap, lk_prop_, m);
+                if (np > 0 && m >= 8) {
+                    const int b = fn_lookup::bucket(m, false);
+                    const int L = lk_.choose(b, (int) lk_prop_.size(), k);
+                    if (L > 0) {
+                        drafts.assign(lk_prop_.begin(), lk_prop_.begin() + L);
+                        lk_src_ = true; lk_b_ = b; lk_n_ = L;
+                        st_.n_drafted += L;
+                        st_.t_draft_s += secs(t0);
+                        last_ = op::draft;
+                        return drafts;
+                    }
+                }
+            }
             if (k > 0) {
                 int32_t dt[7]; float dp[7];
+                const auto td = clk::now();
                 m_->df2_draft(next, N, dt, dp);
+                if (lk_max_ > 0) { lk_.note_d0(secs(td)); lk_.note_d(0.0); }
                 st_.n_draft_runs++;
                 const float conf = m_->df2_conf() > 0.0f ? m_->df2_conf() : m_->mtp_tau();
                 drafts.push_back(dt[0]);
