@@ -709,6 +709,23 @@ public:
             if (S.arm_tau >= 0.0f) batch = false;
             if (S.last != op::prefill && S.last != op::keep) throw std::runtime_error("draft() must follow prefill() or keep()");
         }
+        if (m_->has_dflash2() && reqs.size() > 1 && p_.mtp_k > 0) {
+            // Per-slot DFlash2 rings: keep total batched verify rows <= P100E_FN_MC_MTP_TMAX (default 8)
+            // and skip drafting at K >= 4 (where server_context row cap trims drafts to 0; still commits taps)
+            static const int mc_tmax = [] {
+                const char * e = getenv("P100E_FN_MC_MTP_TMAX");
+                if (!e) return 8;
+                const int v = atoi(e);
+                return v > 0 ? v : 0;
+            }();
+            const int K = (int) reqs.size();
+            const int per_seq = (K >= 4) ? 0 : ((mc_tmax > 0) ? std::max(0, (mc_tmax - K) / K) : p_.mtp_k);
+            for (size_t i = 0; i < reqs.size(); ++i) {
+                const int km = std::min(reqs[i].k_max, per_seq);
+                out[i] = draft_(reqs[i].seq, reqs[i].next, km);
+            }
+            return;
+        }
         if (!batch) { for (size_t i = 0; i < reqs.size(); ++i) out[i] = draft_(reqs[i].seq, reqs[i].next, reqs[i].k_max); return; }
         const auto t0 = clk::now();
         const size_t K = reqs.size();
@@ -852,38 +869,34 @@ public:
             if (n_open > 1) k_max = std::min(k_max, std::max(1, scap / n_open));
         }
         if (m_->has_dflash2()) {
-            // Single shared DFlash2 ring buffer: draft solo requests; skip during concurrent multi-chat (until per-slot rings)
-            if (n_open > 1 && !m_->has_mtp()) return drafts;
-            if (n_open == 1) {
-                const auto t0 = clk::now();
-                const int N = (int) toks_.size();   // position of `next`
-                lk_n_ = 0;
-                dp_.clear();
-                if (last_ == op::keep && !step_.empty()) {
-                    m_->df2_commit(N - (int) step_.size(), (int) step_.size());
-                }
+            const auto t0 = clk::now();
+            const int N = (int) toks_.size();   // position of `next`
+            lk_n_ = 0;
+            dp_.clear();
+            if (last_ == op::keep && !step_.empty()) {
+                m_->df2_commit(N - (int) step_.size(), (int) step_.size());
+            }
+            const int k = std::min({k_max, p_.mtp_k, arm_k_, 7});
+            if (k > 0) {
                 int32_t dt[7]; float dp[7];
                 m_->df2_draft(next, N, dt, dp);
                 st_.n_draft_runs++;
-                const int k = std::min({k_max, p_.mtp_k, arm_k_, 7});
                 const float conf = m_->df2_conf() > 0.0f ? m_->df2_conf() : m_->mtp_tau();
-                if (k > 0) {
-                    drafts.push_back(dt[0]);
-                    double cum = dp[0];
+                drafts.push_back(dt[0]);
+                double cum = dp[0];
+                dp_.push_back((float) cum);
+                for (int j = 1; j < k; ++j) {
+                    cum *= dp[j];
+                    if (conf > 0.0f && cum < conf) break;
+                    drafts.push_back(dt[j]);
                     dp_.push_back((float) cum);
-                    for (int j = 1; j < k; ++j) {
-                        cum *= dp[j];
-                        if (conf > 0.0f && cum < conf) break;
-                        drafts.push_back(dt[j]);
-                        dp_.push_back((float) cum);
-                    }
                 }
-                lk_src_ = false; lk_n_ = (int) drafts.size();
-                st_.n_drafted += (int64_t) drafts.size();
-                st_.t_draft_s += secs(t0);
-                last_ = op::draft;
-                return drafts;
             }
+            lk_src_ = false; lk_n_ = (int) drafts.size();
+            st_.n_drafted += (int64_t) drafts.size();
+            st_.t_draft_s += secs(t0);
+            last_ = op::draft;
+            return drafts;
         }
         if (!m_->has_mtp()) return drafts;
         const auto t0 = clk::now();

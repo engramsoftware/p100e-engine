@@ -526,17 +526,19 @@ void fn_dflash2::free_all() {
         frw(l.gate_proj); frw(l.up_proj); frw(l.down_proj);
     }
     lw_.clear();
-    for (auto *& p : kring_) fr(p);
-    for (auto *& p : vring_) fr(p);
-    kring_.clear(); vring_.clear();
-    fr(ring_pos_);
+    for (auto & sr : slots_) {
+        for (auto *& p : sr.kring) fr(p);
+        for (auto *& p : sr.vring) fr(p);
+        fr(sr.ring_pos);
+        if (sr.graph) { cudaGraphExecDestroy(sr.graph); sr.graph = nullptr; }
+    }
+    slots_.clear();
+    n_slots_ = 1;
 
     fr(d_taps_cat_); fr(d_fcy_); fr(d_kc_); fr(d_vc_);
     fr(d_h_); fr(d_xn_); fr(d_xc_); fr(d_dyn_);
     fr(d_q_); fr(d_k_); fr(d_v_); fr(d_ao_); fr(d_o_);
     fr(d_gate_); fr(d_up_); fr(d_down_); fr(d_hp_);
-    if (draft_graph_) { cudaGraphExecDestroy(draft_graph_); draft_graph_ = nullptr; }
-    draft_gkey_ = {};
     graphs_failed_ = false;
     fr(d_pos_); fr(d_pos0_); frh(h_pos0_pin_); fr(d_mv_scr_);
     fr(d_tk_cv_); fr(d_tk_ci_); fr(d_tk_v_); fr(d_tk_i_);
@@ -548,16 +550,18 @@ void fn_dflash2::free_all() {
     loaded_ = false;
 }
 
-void fn_dflash2::reset() {
-    ring_hi_ = 0;
-    if (!loaded_) return;
+void fn_dflash2::reset(int slot) {
+    if (!loaded_ || slot < 0 || slot >= n_slots_) return;
+    slot_ring & sr = slots_[(size_t) slot];
+    sr.ring_hi = 0;
     DF2_CK(cudaSetDevice(dev_));
-    DF2_CK(cudaMemset(ring_pos_, 0xff, (size_t) RING_CAP * sizeof(int32_t)));
+    DF2_CK(cudaMemset(sr.ring_pos, 0xff, (size_t) RING_CAP * sizeof(int32_t)));
 }
 
-void fn_dflash2::load(const std::string & dir, int dev, bool quant_q4) {
+void fn_dflash2::load(const std::string & dir, int dev, bool quant_q4, int n_slots) {
     free_all();
     dev_ = dev;
+    n_slots_ = std::max(1, n_slots);
     DF2_CK(cudaSetDevice(dev_));
 
     // 1. Read config.json
@@ -714,15 +718,19 @@ void fn_dflash2::load(const std::string & dir, int dev, bool quant_q4) {
     }
     std::fclose(f);
 
-    // 4. Allocate KV ring & scratch buffers
-    kring_.resize((size_t) L_, nullptr);
-    vring_.resize((size_t) L_, nullptr);
+    // 4. Allocate per-slot KV rings & scratch buffers
+    slots_.resize((size_t) n_slots_);
     const size_t ring_elems = (size_t) RING_CAP * NKV_ * HD_;
-    for (int l = 0; l < L_; ++l) {
-        alloc_dev(kring_[(size_t) l], ring_elems);
-        alloc_dev(vring_[(size_t) l], ring_elems);
+    for (int sl = 0; sl < n_slots_; ++sl) {
+        slot_ring & sr = slots_[(size_t) sl];
+        sr.kring.resize((size_t) L_, nullptr);
+        sr.vring.resize((size_t) L_, nullptr);
+        for (int l = 0; l < L_; ++l) {
+            alloc_dev(sr.kring[(size_t) l], ring_elems);
+            alloc_dev(sr.vring[(size_t) l], ring_elems);
+        }
+        alloc_dev(sr.ring_pos, (size_t) RING_CAP);
     }
-    alloc_dev(ring_pos_, (size_t) RING_CAP);
 
     alloc_dev(d_taps_cat_, (size_t) BLOCK_SIZE * n_taps() * H_);
     alloc_dev(d_fcy_, (size_t) BLOCK_SIZE * H_);
@@ -762,11 +770,11 @@ void fn_dflash2::load(const std::string & dir, int dev, bool quant_q4) {
     DF2_CK(cudaMallocHost(&h_tk_i_pin_, (size_t) N_DRAFTS * TOP_K * sizeof(int32_t)));
 
     loaded_ = true;
-    reset();
+    for (int sl = 0; sl < n_slots_; ++sl) reset(sl);
     DF2_CK(cudaDeviceSynchronize());
 
-    std::printf("fn_dflash2: loaded %s (%d layers, H=%d, FF=%d, %s, %.1f MiB VRAM, host codebooks %.1f MiB, taps=[",
-                dir.c_str(), L_, H_, FF_, quant_q4 ? "Q4_0" : "Q8_0",
+    std::printf("fn_dflash2: loaded %s (%d layers, H=%d, FF=%d, %s, %d slots, %.1f MiB VRAM, host codebooks %.1f MiB, taps=[",
+                dir.c_str(), L_, H_, FF_, quant_q4 ? "Q4_0" : "Q8_0", n_slots_,
                 vram_bytes_ / (1024.0 * 1024.0),
                 (pred_cb_.size() + succ_cb_.size()) * 2.0 / (1024.0 * 1024.0));
     for (size_t i = 0; i < tap_layers_.size(); ++i) std::printf("%s%d", i ? "," : "", tap_layers_[i]);
@@ -774,11 +782,12 @@ void fn_dflash2::load(const std::string & dir, int dev, bool quant_q4) {
     std::fflush(stdout);
 }
 
-void fn_dflash2::push_context_concat(const float * taps_concat_d, int pos0, int n, cudaStream_t s) {
-    if (!loaded_ || n <= 0) return;
+void fn_dflash2::push_context_concat(const float * taps_concat_d, int pos0, int n, cudaStream_t s, int slot) {
+    if (!loaded_ || n <= 0 || slot < 0 || slot >= n_slots_) return;
     // P100E_FN_DF2_NOCTX=1 (experiment): feed no target context, the block sees only itself
     static const bool noctx = getenv("P100E_FN_DF2_NOCTX") && atoi(getenv("P100E_FN_DF2_NOCTX")) != 0;
     if (noctx) return;
+    slot_ring & sr = slots_[(size_t) slot];
     const int tap_w = n_taps() * H_;
     const int nkv_hd = NKV_ * HD_;
     for (int r0 = 0; r0 < n; r0 += BLOCK_SIZE) {
@@ -795,15 +804,15 @@ void fn_dflash2::push_context_concat(const float * taps_concat_d, int pos0, int 
             k::rmsnorm(d_kc_, lw.k_norm, d_kc_, (int64_t) m * NKV_, HD_, eps_, s);
             k::rope_neox(d_kc_, d_pos_, m, NKV_, HD_, HD_, rope_theta_, s);
             df2_ring_write_k<<<dim3((nkv_hd + 255) / 256, m), 256, 0, s>>>(
-                d_kc_, d_vc_, kring_[(size_t) l], vring_[(size_t) l], ring_pos_,
+                d_kc_, d_vc_, sr.kring[(size_t) l], sr.vring[(size_t) l], sr.ring_pos,
                 p0, m, nkv_hd, RING_CAP);
         }
     }
-    ring_hi_ = pos0 + n;
+    sr.ring_hi = pos0 + n;
 }
 
-void fn_dflash2::push_context_planes(const float * const * tap_planes, int pos0, int n, cudaStream_t s) {
-    if (!loaded_ || n <= 0) return;
+void fn_dflash2::push_context_planes(const float * const * tap_planes, int pos0, int n, cudaStream_t s, int slot) {
+    if (!loaded_ || n <= 0 || slot < 0 || slot >= n_slots_) return;
     const int nt = n_taps();
     const int total = nt * H_;
     for (int r0 = 0; r0 < n; r0 += BLOCK_SIZE) {
@@ -812,11 +821,12 @@ void fn_dflash2::push_context_planes(const float * const * tap_planes, int pos0,
         arg.n_taps = nt;
         for (int k = 0; k < nt; ++k) arg.p[k] = tap_planes[k] + (size_t) r0 * H_;
         df2_concat_planes_k<<<dim3((total + 255) / 256, m), 256, 0, s>>>(arg, d_taps_cat_, m, H_);
-        push_context_concat(d_taps_cat_, pos0 + r0, m, s);
+        push_context_concat(d_taps_cat_, pos0 + r0, m, s, slot);
     }
 }
 
-void fn_dflash2::run_block_backbone(int pos0, const float * embed_blk_d, cudaStream_t s) {
+void fn_dflash2::run_block_backbone(int pos0, const float * embed_blk_d, cudaStream_t s, int slot) {
+    const slot_ring & sr = slots_[(size_t) slot];
     const int M = BLOCK_SIZE;
     const float scale = 1.0f / std::sqrt((float) HD_);
     DF2_CK(cudaMemcpyAsync(d_h_, embed_blk_d, (size_t) M * H_ * sizeof(float), cudaMemcpyDeviceToDevice, s));
@@ -841,7 +851,7 @@ void fn_dflash2::run_block_backbone(int pos0, const float * embed_blk_d, cudaStr
         k::rope_neox(d_k_, d_pos_, M, NKV_, HD_, HD_, rope_theta_, s);
 
         df2_attn_k<<<dim3(NH_, M), 128, 0, s>>>(
-            d_q_, d_k_, d_v_, kring_[(size_t) l], vring_[(size_t) l], ring_pos_,
+            d_q_, d_k_, d_v_, sr.kring[(size_t) l], sr.vring[(size_t) l], sr.ring_pos,
             d_ao_, d_pos0_, M, NH_, NKV_, window_, RING_CAP, is_causal_, scale);
 
         fast::matvec(lw.o_proj.pk, d_ao_, d_o_, M, d_mv_scr_, s);
@@ -866,10 +876,10 @@ void fn_dflash2::run_block_backbone(int pos0, const float * embed_blk_d, cudaStr
     k::rmsnorm(d_h_, final_norm_, d_xn_, M, H_, eps_, s);
 }
 
-std::vector<float> fn_dflash2::debug_forward_block(int pos0, const float * embed_blk_d, cudaStream_t s) {
+std::vector<float> fn_dflash2::debug_forward_block(int pos0, const float * embed_blk_d, cudaStream_t s, int slot) {
     *h_pos0_pin_ = pos0;
     DF2_CK(cudaMemcpyAsync(d_pos0_, h_pos0_pin_, sizeof(int32_t), cudaMemcpyHostToDevice, s));
-    run_block_backbone(pos0, embed_blk_d, s);
+    run_block_backbone(pos0, embed_blk_d, s, slot);
     std::vector<float> out((size_t) BLOCK_SIZE * H_);
     DF2_CK(cudaMemcpyAsync(out.data(), d_xn_, out.size() * sizeof(float), cudaMemcpyDeviceToHost, s));
     DF2_CK(cudaStreamSynchronize(s));
@@ -911,12 +921,14 @@ void fn_dflash2::select_walk_host(int32_t anchor_tok, const float * hp_host,
 void fn_dflash2::draft(int32_t anchor_tok, int pos0, const float * embed_blk_d,
                        const fast::packed_weight & lm_head, const int32_t * head_vocab,
                        float * logits_d, void * mv_scratch_d,
-                       int32_t out_tok[N_DRAFTS], float out_prob[N_DRAFTS], cudaStream_t s) {
+                       int32_t out_tok[N_DRAFTS], float out_prob[N_DRAFTS], cudaStream_t s, int slot) {
+    if (slot < 0 || slot >= n_slots_) throw std::runtime_error("fn_dflash2: slot out of range");
+    slot_ring & sr = slots_[(size_t) slot];
     *h_pos0_pin_ = pos0;
     DF2_CK(cudaMemcpyAsync(d_pos0_, h_pos0_pin_, sizeof(int32_t), cudaMemcpyHostToDevice, s));
 
     auto enqueue_body = [&]() {
-        run_block_backbone(pos0, embed_blk_d, s);
+        run_block_backbone(pos0, embed_blk_d, s, slot);
         const float * h_draft = d_xn_ + H_;
         fast::matvec(sel_hidden_proj_.pk, h_draft, d_hp_, N_DRAFTS, d_mv_scr_, s);
         fast::matvec(lm_head, h_draft, logits_d, N_DRAFTS, mv_scratch_d, s);
@@ -933,19 +945,19 @@ void fn_dflash2::draft(int32_t anchor_tok, int pos0, const float * embed_blk_d,
 
     const draft_graph_key key{embed_blk_d, lm_head.data, lm_head.n_out, logits_d, mv_scratch_d};
     if (graphs_on_ && !graphs_failed_ && s != nullptr) {
-        if (!draft_graph_ || !(draft_gkey_ == key)) {
-            if (draft_graph_) { cudaGraphExecDestroy(draft_graph_); draft_graph_ = nullptr; }
+        if (!sr.graph || !(sr.gkey == key)) {
+            if (sr.graph) { cudaGraphExecDestroy(sr.graph); sr.graph = nullptr; }
             cudaGraph_t g = nullptr;
             if (cudaStreamBeginCapture(s, cudaStreamCaptureModeRelaxed) == cudaSuccess) {
                 enqueue_body();
                 if (cudaStreamEndCapture(s, &g) == cudaSuccess && g != nullptr) {
-                    cudaError_t ie = cudaGraphInstantiate(&draft_graph_, g, nullptr, nullptr, 0);
+                    cudaError_t ie = cudaGraphInstantiate(&sr.graph, g, nullptr, nullptr, 0);
                     cudaGraphDestroy(g);
                     if (ie == cudaSuccess) {
-                        draft_gkey_ = key;
+                        sr.gkey = key;
                     } else {
                         (void) cudaGetLastError();
-                        draft_graph_ = nullptr;
+                        sr.graph = nullptr;
                         graphs_failed_ = true;
                     }
                 } else {
@@ -958,8 +970,8 @@ void fn_dflash2::draft(int32_t anchor_tok, int pos0, const float * embed_blk_d,
                 graphs_failed_ = true;
             }
         }
-        if (draft_graph_) {
-            DF2_CK(cudaGraphLaunch(draft_graph_, s));
+        if (sr.graph) {
+            DF2_CK(cudaGraphLaunch(sr.graph, s));
         } else {
             enqueue_body();
         }

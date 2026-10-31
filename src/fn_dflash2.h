@@ -34,9 +34,11 @@ public:
     fn_dflash2 & operator=(const fn_dflash2 &) = delete;
 
     // Load config.json + model.safetensors from `dir` onto GPU `dev`.
-    // quant_q4: false = Q8_0 (~272 MiB VRAM), true = Q4_0 (~140 MiB VRAM).
-    void load(const std::string & dir, int dev, bool quant_q4 = false);
+    // quant_q4: false = Q8_0 (~284 MiB VRAM), true = Q4_0 (~156 MiB VRAM).
+    // n_slots: number of independent sequence KV rings (~10 MiB per slot).
+    void load(const std::string & dir, int dev, bool quant_q4 = false, int n_slots = 1);
     bool loaded() const { return loaded_; }
+    int n_slots() const { return n_slots_; }
 
     // 0-based Qwen4 trunk layer indices whose block-input (hc_mixed of target_layer_ids[k] + 1) is tapped.
     const std::vector<int> & tap_layers() const { return tap_layers_; }
@@ -50,18 +52,18 @@ public:
     int sliding_window() const { return window_; }
     size_t vram_bytes() const { return vram_bytes_; }
 
-    void reset();
-    void set_ring_hi(int pos) { ring_hi_ = pos; }
-    int ring_hi() const { return ring_hi_; }
+    void reset(int slot = 0);
+    void set_ring_hi(int pos, int slot = 0) { if (slot >= 0 && slot < n_slots_) slots_[(size_t) slot].ring_hi = pos; }
+    int ring_hi(int slot = 0) const { return (slot >= 0 && slot < n_slots_) ? slots_[(size_t) slot].ring_hi : 0; }
 
-    // Push `n` committed context rows starting at position `pos0`.
+    // Push `n` committed context rows starting at position `pos0` into `slot`.
     // `tap_planes[k]` points to device [>= n][H] f32 for tap k = 0..n_taps()-1.
-    void push_context_planes(const float * const * tap_planes, int pos0, int n, cudaStream_t s);
+    void push_context_planes(const float * const * tap_planes, int pos0, int n, cudaStream_t s, int slot = 0);
 
-    // Push `n` committed context rows from a single concatenated device buffer [n][n_taps * H] f32.
-    void push_context_concat(const float * taps_concat_d, int pos0, int n, cudaStream_t s);
+    // Push `n` committed context rows from a single concatenated device buffer [n][n_taps * H] f32 into `slot`.
+    void push_context_concat(const float * taps_concat_d, int pos0, int n, cudaStream_t s, int slot = 0);
 
-    // Run 8-row block forward + LM head top-16 + rank-256 selector walk.
+    // Run 8-row block forward + LM head top-16 + rank-256 selector walk for `slot`.
     // `embed_blk_d`: device [8][H] f32 = [embed(anchor_tok), embed(mask_token) x 7].
     // `lm_head`: target model's packed LM head on `dev` (full vocab or subset head).
     // `head_vocab`: nullptr for full vocab (0..V-1), else host pointer to `lm_head.n_out` token ids.
@@ -70,10 +72,10 @@ public:
     void draft(int32_t anchor_tok, int pos0, const float * embed_blk_d,
                const fast::packed_weight & lm_head, const int32_t * head_vocab,
                float * logits_d, void * mv_scratch_d,
-               int32_t out_tok[N_DRAFTS], float out_prob[N_DRAFTS], cudaStream_t s);
+               int32_t out_tok[N_DRAFTS], float out_prob[N_DRAFTS], cudaStream_t s, int slot = 0);
 
     // Parity test helpers
-    std::vector<float> debug_forward_block(int pos0, const float * embed_blk_d, cudaStream_t s);
+    std::vector<float> debug_forward_block(int pos0, const float * embed_blk_d, cudaStream_t s, int slot = 0);
     void select_walk_host(int32_t anchor_tok, const float * hp_host,
                           const int32_t * top_ids, const float * top_vals,
                           int32_t out_tok[N_DRAFTS], float out_prob[N_DRAFTS]) const;
@@ -97,11 +99,12 @@ private:
         qweight gate_proj, up_proj, down_proj;
     };
 
-    void run_block_backbone(int pos0, const float * embed_blk_d, cudaStream_t s);
+    void run_block_backbone(int pos0, const float * embed_blk_d, cudaStream_t s, int slot);
     void free_all();
 
     bool loaded_ = false;
     int dev_ = 0;
+    int n_slots_ = 1;
     int H_ = 2048;
     int FF_ = 6144;
     int L_ = 5;
@@ -137,9 +140,26 @@ private:
     std::vector<uint16_t> pred_cb_;
     std::vector<uint16_t> succ_cb_;
 
-    // KV ring buffers on GPU: [L][RING_CAP][NKV][HD] fp16
-    std::vector<__half *> kring_, vring_;
-    int32_t * ring_pos_ = nullptr;        // [RING_CAP]
+    // Per-slot KV ring buffers + CUDA graphs on GPU: [n_slots][L][RING_CAP][NKV][HD] fp16 (~10 MiB/slot)
+    struct draft_graph_key {
+        const float * emb = nullptr;
+        const void * head_data = nullptr;
+        int64_t head_n_out = 0;
+        float * logits = nullptr;
+        void * mv_scr = nullptr;
+        bool operator==(const draft_graph_key & o) const {
+            return emb == o.emb && head_data == o.head_data && head_n_out == o.head_n_out &&
+                   logits == o.logits && mv_scr == o.mv_scr;
+        }
+    };
+    struct slot_ring {
+        std::vector<__half *> kring, vring;
+        int32_t * ring_pos = nullptr;
+        int ring_hi = 0;
+        cudaGraphExec_t graph = nullptr;
+        draft_graph_key gkey;
+    };
+    std::vector<slot_ring> slots_;
 
     // Scratch buffers on GPU
     float * d_taps_cat_ = nullptr;        // [8][n_taps * H]
@@ -164,19 +184,7 @@ private:
     int32_t * h_pos0_pin_ = nullptr;      // [1] pinned host scalar pos0
     void * d_mv_scr_ = nullptr;           // fast::matvec scratch for 8 rows
 
-    // CUDA graph for draft() (captures backbone + hidden_proj + lm_head + topk16 + D2H)
-    cudaGraphExec_t draft_graph_ = nullptr;
-    struct draft_graph_key {
-        const float * emb = nullptr;
-        const void * head_data = nullptr;
-        int64_t head_n_out = 0;
-        float * logits = nullptr;
-        void * mv_scr = nullptr;
-        bool operator==(const draft_graph_key & o) const {
-            return emb == o.emb && head_data == o.head_data && head_n_out == o.head_n_out &&
-                   logits == o.logits && mv_scr == o.mv_scr;
-        }
-    } draft_gkey_;
+    // CUDA graph toggle
     bool graphs_on_ = true;
     bool graphs_failed_ = false;
 

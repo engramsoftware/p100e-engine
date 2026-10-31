@@ -382,9 +382,9 @@ private:
         bool attn = false;
         const float *hc_attn_norm = nullptr, *hc_attn_inject = nullptr, *hc_ffn_norm = nullptr, *hc_ffn_inject = nullptr;
         dw hc_attn_down, hc_attn_up, hc_ffn_down, hc_ffn_up;
-        dw attn_q, attn_k, attn_v, attn_output;
+        dw attn_q, attn_k, attn_v, attn_kv, attn_output;
         const float *attn_q_norm = nullptr, *attn_k_norm = nullptr;
-        dw attn_qkv, attn_gate, ssm_beta, ssm_alpha, ssm_out;
+        dw attn_qkv, attn_gate, gdn_qkvg, ssm_beta, ssm_alpha, gdn_ba, ssm_out;
         const float *ssm_conv1d = nullptr, *ssm_dt = nullptr, *ssm_a = nullptr, *ssm_norm = nullptr;
         dw router;                                   // ffn_gate_inp F32 [n_expert][E]
         const float * shexp_gate = nullptr;          // ffn_gate_inp_shexp [E]
@@ -544,6 +544,7 @@ private:
     };
     void load(const std::vector<int> & devices);
     dw upload_weight(rank_state & S, const gguf_tensor * t, const char * what, int64_t expert = -1, int64_t rows0 = 0, int64_t nrows = -1);
+    dw merge_pair(rank_state & S, dw & a, dw & b);
     dw upload_raw(rank_state & S, uint32_t type, const uint8_t * src, int64_t n_in, int64_t n_out, const char * what);
     // host -> device copy; a source inside the file mapping is read with ReadFile through the bounce buffer (no faults)
     void h2d(rank_state & S, void * dst, const uint8_t * src, size_t n);
@@ -791,6 +792,7 @@ private:
         int pend_rb_T = 0, pend_rb_keep = 0;     // pipe driver: a rollback not yet sent to node 0
         bool pend_reset = false;                 // pipe driver: a reset not yet sent to node 0
         int snap0 = 0;                           // shared rollback snapshot pool: first snapshot row of this slot's last batch
+        int df2_row0 = 0;                        // DFlash2: first tap row of this slot's last forward / forward_batch
     };
     std::vector<fn_seq> sq_ = std::vector<fn_seq>(1);
     int cur_ = 0;

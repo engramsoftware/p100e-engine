@@ -16,6 +16,7 @@
 #include <sys/stat.h>   // P100E_FN_AR_CTL (stat)
 #include "fast/gemm.cuh"
 #include "fast/ssm.cuh"
+#include "fast/a16q.cuh"
 #include "fast/matvec_internal.cuh"
 #include "../third_party/ggml/convert.cuh"
 
@@ -153,6 +154,29 @@ __global__ void rmsnorm_sig_gated_k(const float * x, const float * w, const floa
     ss = block_sum(ss);
     const float sc = rsqrtf(ss / ncols + eps);
     for (int i = threadIdx.x; i < ncols; i += blockDim.x) y[off + i] = x[off + i] * sc * w[i] * sigm(z[off + i]);
+}
+// Fused sigmoid_mul(x, g) -> a16 quantize directly into qbuf (bit-identical to k::sigmoid_mul + fast::matvec_quantize)
+__global__ void sigmoid_mul_a16_k(const float * __restrict__ x, const float * __restrict__ g,
+                                  void * __restrict__ qbuf, int T, int n_in) {
+    const int ng = n_in / 32;
+    const int t = blockIdx.y;
+    const int g_idx = blockIdx.x * (blockDim.x >> 3) + (threadIdx.x >> 3);
+    const int l = threadIdx.x & 7;
+    const bool valid = g_idx < ng;
+    float4 v4 = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+    if (valid) {
+        const size_t off = (size_t) t * n_in + (size_t) g_idx * 32 + l * 4;
+        const float4 xv = reinterpret_cast<const float4 *>(x + off)[0];
+        const float4 gv = reinterpret_cast<const float4 *>(g + off)[0];
+        v4.x = xv.x * (1.0f / (1.0f + expf(-gv.x)));
+        v4.y = xv.y * (1.0f / (1.0f + expf(-gv.y)));
+        v4.z = xv.z * (1.0f / (1.0f + expf(-gv.z)));
+        v4.w = xv.w * (1.0f / (1.0f + expf(-gv.w)));
+    }
+    fast::a16_quant8(v4,
+                     valid ? fast::a16_qs(qbuf, t, g_idx, ng) : nullptr,
+                     valid ? fast::a16_ads(qbuf, t, g_idx, ng, T) : nullptr,
+                     valid);
 }
 // lo = silu(lo * s)
 __global__ void silu_scale_k(float * x, float s, int64_t n) {
@@ -1076,6 +1100,34 @@ fn_model::dw fn_model::upload_raw(rank_state & S, uint32_t type, const uint8_t *
     S.dense.push_back(w);
     load_dbg2(what, bytes);
     return w;
+}
+
+// Concatenate two packed weights of identical type/layout/n_in/stride into one contiguous GPU allocation (0 extra VRAM)
+// so T <= 8 decode/verify runs them in ONE bit-identical matvec_prequantized_parts launch (P100E_FN_MERGE_INPROJ=1).
+fn_model::dw fn_model::merge_pair(rank_state & S, dw & a, dw & b) {
+    dw m{};
+    static const bool on = getenv("P100E_FN_MERGE_INPROJ") && atoi(getenv("P100E_FN_MERGE_INPROJ")) != 0;
+    if (!on) return m;
+    if (a.raw || b.raw || !a.d || !b.d || a.pk.layout != b.pk.layout || a.pk.type != b.pk.type ||
+        a.pk.n_in != b.pk.n_in || a.pk.stride != b.pk.stride) return m;
+    const size_t rb = fast::row_stride(a.pk);
+    if (rb == 0 || rb * (size_t) a.pk.n_out != a.bytes || rb * (size_t) b.pk.n_out != b.bytes) return m;
+    void * d = nullptr;
+    const size_t tot = a.bytes + b.bytes;
+    if (cudaMalloc(&d, tot) != cudaSuccess) { (void) cudaGetLastError(); return m; }
+    CK(cudaMemcpyAsync(d, a.d, a.bytes, cudaMemcpyDeviceToDevice, S.s));
+    CK(cudaMemcpyAsync((char *) d + a.bytes, b.d, b.bytes, cudaMemcpyDeviceToDevice, S.s));
+    CK(cudaStreamSynchronize(S.s));
+    void * old_a = a.d, * old_b = b.d;
+    for (auto & x : S.dense) {
+        if (x.d == old_a || x.d == old_b) { cudaFree(x.d); x.d = nullptr; x.owns = false; }
+    }
+    a.d = d; a.pk.data = d; a.owns = false;
+    b.d = (char *) d + a.bytes; b.pk.data = b.d; b.owns = false;
+    m.d = d; m.bytes = tot; m.owns = true; m.raw = false;
+    m.pk = a.pk; m.pk.n_out = a.pk.n_out + b.pk.n_out; m.pk.bytes = tot;
+    S.dense.push_back(m);
+    return m;
 }
 
 // types / shapes without a p100e GEMV kernel (IQ4_NL / IQ4_XS / MXFP4 rows need n_in % 256 in the generic kernel)
@@ -2450,6 +2502,7 @@ void fn_model::load(const std::vector<int> & devices) {
                 L.attn_q = upload_weight(S, g_.find(bn(fil, "attn_q.weight")), "attn_q", -1, (int64_t) S.h0 * 2 * HD_, (int64_t) S.Hr * 2 * HD_);
                 L.attn_k = upload_weight(S, g_.find(bn(fil, "attn_k.weight")), "attn_k", -1, (int64_t) S.hkv0 * HD_, (int64_t) S.HKVr * HD_);
                 L.attn_v = upload_weight(S, g_.find(bn(fil, "attn_v.weight")), "attn_v", -1, (int64_t) S.hkv0 * HD_, (int64_t) S.HKVr * HD_);
+                L.attn_kv = merge_pair(S, L.attn_k, L.attn_v);
                 L.attn_output = S.Hr == H_ ? upload_weight(S, g_.find(bn(fil, "attn_output.weight")), "attn_output")
                                            : upload_cols(S, g_.find(bn(fil, "attn_output.weight")), "attn_output", {{(int64_t) S.h0 * HD_, (int64_t) S.Hr * HD_}});
                 L.attn_q_norm = small(S, bn(fil, "attn_q_norm.weight")); L.attn_k_norm = small(S, bn(fil, "attn_k_norm.weight"));
@@ -2505,6 +2558,8 @@ void fn_model::load(const std::vector<int> & devices) {
                     L.ssm_beta = upload_weight(S, g_.find(bn(fil, "ssm_beta.weight")), "ssm_beta");
                     L.ssm_alpha = upload_weight(S, g_.find(bn(fil, "ssm_alpha.weight")), "ssm_alpha");
                     L.ssm_dt = small(S, bn(fil, "ssm_dt.bias")); L.ssm_a = small(S, bn(fil, "ssm_a"));
+                    L.gdn_qkvg = merge_pair(S, L.attn_qkv, L.attn_gate);
+                    L.gdn_ba   = merge_pair(S, L.ssm_beta, L.ssm_alpha);
                 } else {
                     // the delta-net kernels pair v head j with k head j % HK: this rank owns v heads m*HK + hk0 + i
                     // (m < HV/HK, i < HKr), three row segments; local v head m*HKr + i then pairs with local k head i
@@ -2522,6 +2577,8 @@ void fn_model::load(const std::vector<int> & devices) {
                     L.attn_gate = upload_rows(S, g_.find(bn(fil, "attn_gate.weight")), "attn_gate", vrows);
                     L.ssm_beta = upload_rows(S, g_.find(bn(fil, "ssm_beta.weight")), "ssm_beta", vheads);
                     L.ssm_alpha = upload_rows(S, g_.find(bn(fil, "ssm_alpha.weight")), "ssm_alpha", vheads);
+                    L.gdn_qkvg = merge_pair(S, L.attn_qkv, L.attn_gate);
+                    L.gdn_ba   = merge_pair(S, L.ssm_beta, L.ssm_alpha);
                     auto gather_f32 = [&](const std::string & name, const std::vector<std::pair<int64_t, int64_t>> & segs, int64_t w) {
                         const gguf_tensor * t = g_.find(name);
                         if (!t) throw std::runtime_error("fn_model: missing " + name);
@@ -2837,16 +2894,34 @@ void fn_model::ple(rank_state & S, int il, const std::vector<int32_t> & tokens) 
 
 void fn_model::layer_attn(rank_state & S, int il, const float * cur, float * out, int T, int part) {
     layer_w & L = S.lw[il];
-    if (part == 3) { k::sigmoid_mul(S.b, S.d, (int64_t) T * S.Hr * HD_, S.s); mv(S, L.attn_output, S.b, out, T); return; }
+    if (part == 3) {
+        static const bool sig_a16 = getenv("P100E_FN_SIG_A16") && atoi(getenv("P100E_FN_SIG_A16")) != 0;
+        const int n_in = S.Hr * HD_;
+        if (sig_a16 && T <= 8 && can_preq(L.attn_output, T) && (n_in % 32 == 0)) {
+            const int ng = n_in / 32;
+            const int gpb = 32; // 256 threads / 8 lanes per group
+            fnk::sigmoid_mul_a16_k<<<dim3((ng + gpb - 1) / gpb, T), 256, 0, S.s>>>(S.b, S.d, S.mv_scratch, T, n_in);
+            fast::matvec_prequantized(L.attn_output.pk, S.b, S.mv_scratch, out, T, S.s);
+            return;
+        }
+        k::sigmoid_mul(S.b, S.d, (int64_t) T * n_in, S.s);
+        mv(S, L.attn_output, S.b, out, T);
+        return;
+    }
     if (part != 2) {
     const bool pq = T <= 8 && (can_preq(L.attn_q, T) || can_preq(L.attn_k, T) || can_preq(L.attn_v, T));
     if (pq) fast::matvec_quantize(cur, E_, T, S.mv_scratch, S.s);
     mv_preq(S, L.attn_q, cur, pq ? S.mv_scratch : nullptr, S.a, T);             // [T][H][2*HD]
     k::split_q_gate(S.a, S.c, S.d, T, S.Hr, HD_, S.s);                          // q -> c [T][H][HD], gate -> d [T][H*HD]
     k::rmsnorm(S.c, L.attn_q_norm, S.c, (int64_t) T * S.Hr, HD_, eps_, S.s);
-    mv_preq(S, L.attn_k, cur, pq ? S.mv_scratch : nullptr, S.e, T);             // [T][HKV][HD]
+    if (T <= 8 && L.attn_kv.d) {
+        const fast::mv_out parts[2] = {{S.e, L.attn_k.pk.n_out}, {S.g, L.attn_v.pk.n_out}};
+        fast::matvec_prequantized_parts(L.attn_kv.pk, cur, pq ? S.mv_scratch : nullptr, parts, 2, T, S.s);
+    } else {
+        mv_preq(S, L.attn_k, cur, pq ? S.mv_scratch : nullptr, S.e, T);         // [T][HKV][HD]
+        mv_preq(S, L.attn_v, cur, pq ? S.mv_scratch : nullptr, S.g, T);
+    }
     k::rmsnorm(S.e, L.attn_k_norm, S.e, (int64_t) T * S.HKVr, HD_, eps_, S.s);
-    mv_preq(S, L.attn_v, cur, pq ? S.mv_scratch : nullptr, S.g, T);
     rope_rows(S, S.c, T, S.Hr, HD_);
     rope_rows(S, S.e, T, S.HKVr, HD_);
     if (part == 1) return;
@@ -3091,10 +3166,20 @@ void fn_model::layer_gdn(rank_state & S, int il, const float * cur, float * out,
     layer_w & L = S.lw[il];
     const bool pq = T <= 8 && (can_preq(L.attn_qkv, T) || can_preq(L.attn_gate, T) || can_preq(L.ssm_beta, T) || can_preq(L.ssm_alpha, T));
     if (pq) fast::matvec_quantize(cur, E_, T, S.mv_scratch, S.s);
-    mv_preq(S, L.attn_qkv, cur, pq ? S.mv_scratch : nullptr, S.a, T);           // [T][CONV_C]
-    mv_preq(S, L.attn_gate, cur, pq ? S.mv_scratch : nullptr, S.b, T);          // z [T][HV*DV]
-    mv_preq(S, L.ssm_beta, cur, pq ? S.mv_scratch : nullptr, S.d, T);           // [T][HV]
-    mv_preq(S, L.ssm_alpha, cur, pq ? S.mv_scratch : nullptr, S.e, T);          // [T][HV]
+    if (T <= 8 && L.gdn_qkvg.d) {
+        const fast::mv_out parts[2] = {{S.a, L.attn_qkv.pk.n_out}, {S.b, L.attn_gate.pk.n_out}};
+        fast::matvec_prequantized_parts(L.gdn_qkvg.pk, cur, pq ? S.mv_scratch : nullptr, parts, 2, T, S.s);
+    } else {
+        mv_preq(S, L.attn_qkv, cur, pq ? S.mv_scratch : nullptr, S.a, T);           // [T][CONV_C]
+        mv_preq(S, L.attn_gate, cur, pq ? S.mv_scratch : nullptr, S.b, T);          // z [T][HV*DV]
+    }
+    if (T <= 8 && L.gdn_ba.d) {
+        const fast::mv_out parts[2] = {{S.d, L.ssm_beta.pk.n_out}, {S.e, L.ssm_alpha.pk.n_out}};
+        fast::matvec_prequantized_parts(L.gdn_ba.pk, cur, pq ? S.mv_scratch : nullptr, parts, 2, T, S.s);
+    } else {
+        mv_preq(S, L.ssm_beta, cur, pq ? S.mv_scratch : nullptr, S.d, T);           // [T][HV]
+        mv_preq(S, L.ssm_alpha, cur, pq ? S.mv_scratch : nullptr, S.e, T);          // [T][HV]
+    }
     static const bool gdn_ref = getenv("P100E_FN_GDN_REF") && atoi(getenv("P100E_FN_GDN_REF")) != 0;
     const bool oq = !gdn_ref && can_preq(L.ssm_out, T);
     gdn_core(S, il, T, 0, oq ? S.mv_scratch : nullptr);
@@ -4628,6 +4713,7 @@ std::vector<float> fn_model::forward_n(const std::vector<int32_t> & tokens, int 
     fn_check_tokens(tokens, VOCAB_);
     if (seq().n_past + T > o_.n_ctx) throw std::runtime_error("fn_model: context full");
     seq().snap0 = 0;   // solo forward always writes shared rollback snapshots from row 0
+    seq().df2_row0 = 0;
     const int R = (int) rk_.size();
     dumped_.clear();
     static const bool time_env = getenv("P100E_FN_TIME") && atoi(getenv("P100E_FN_TIME")) != 0;
@@ -4841,15 +4927,26 @@ void fn_model::run_layer_batch(int il, int T, const std::vector<int32_t> & token
             if (il == PLE_LAYER_) ple_batch(S, il, tokens);
             seg_run_batch(S, il, 0, T, L.attn ? (bany_mm_ ? 1 : 0) : gdn_ex, [&] {
                 hc_mix(S, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject, S.cur, S.inject, T);
+                if (r == 0) df2_tap_capture(S, il, T);
                 if (L.attn) {
                     attn_batch_part1(S, il, T);
                 } else {
                     const bool pq = T <= 8 && (can_preq(L.attn_qkv, T) || can_preq(L.attn_gate, T) || can_preq(L.ssm_beta, T) || can_preq(L.ssm_alpha, T));
                     if (pq) fast::matvec_quantize(S.cur, E_, T, S.mv_scratch, S.s);
-                    mv_preq(S, L.attn_qkv, S.cur, pq ? S.mv_scratch : nullptr, S.a, T);
-                    mv_preq(S, L.attn_gate, S.cur, pq ? S.mv_scratch : nullptr, S.b, T);
-                    mv_preq(S, L.ssm_beta, S.cur, pq ? S.mv_scratch : nullptr, S.d, T);
-                    mv_preq(S, L.ssm_alpha, S.cur, pq ? S.mv_scratch : nullptr, S.e, T);
+                    if (T <= 8 && L.gdn_qkvg.d) {
+                        const fast::mv_out parts[2] = {{S.a, L.attn_qkv.pk.n_out}, {S.b, L.attn_gate.pk.n_out}};
+                        fast::matvec_prequantized_parts(L.gdn_qkvg.pk, S.cur, pq ? S.mv_scratch : nullptr, parts, 2, T, S.s);
+                    } else {
+                        mv_preq(S, L.attn_qkv, S.cur, pq ? S.mv_scratch : nullptr, S.a, T);
+                        mv_preq(S, L.attn_gate, S.cur, pq ? S.mv_scratch : nullptr, S.b, T);
+                    }
+                    if (T <= 8 && L.gdn_ba.d) {
+                        const fast::mv_out parts[2] = {{S.d, L.ssm_beta.pk.n_out}, {S.e, L.ssm_alpha.pk.n_out}};
+                        fast::matvec_prequantized_parts(L.gdn_ba.pk, S.cur, pq ? S.mv_scratch : nullptr, parts, 2, T, S.s);
+                    } else {
+                        mv_preq(S, L.ssm_beta, S.cur, pq ? S.mv_scratch : nullptr, S.d, T);
+                        mv_preq(S, L.ssm_alpha, S.cur, pq ? S.mv_scratch : nullptr, S.e, T);
+                    }
                     static const bool gdn_ref = getenv("P100E_FN_GDN_REF") && atoi(getenv("P100E_FN_GDN_REF")) != 0;
                     const bool oq = !gdn_ref && S.gdn_desc_d && !bs_.empty() && bs_.size() <= (size_t) fast::GDN_NSEQ_CAP && bmaxT_ <= 8 && can_preq(L.ssm_out, T);
                     gdn_core_batch(S, il, T, oq ? S.mv_scratch : nullptr);
@@ -4925,14 +5022,25 @@ void fn_model::run_layer_batch(int il, int T, const std::vector<int32_t> & token
         layer_w & L = S.lw[il];
         if (il == PLE_LAYER_) ple_batch(S, il, tokens);
         hc_mix(S, L.hc_attn_norm, L.hc_attn_down, L.hc_attn_up, L.hc_attn_inject, S.cur, S.inject, T);
+        if (r == 0) df2_tap_capture(S, il, T);
         if (L.attn) attn_batch(S, il, T);
         else {
             const bool pq = T <= 8 && (can_preq(L.attn_qkv, T) || can_preq(L.attn_gate, T) || can_preq(L.ssm_beta, T) || can_preq(L.ssm_alpha, T));
             if (pq) fast::matvec_quantize(S.cur, E_, T, S.mv_scratch, S.s);
-            mv_preq(S, L.attn_qkv, S.cur, pq ? S.mv_scratch : nullptr, S.a, T);  // [T][CONV_C]
-            mv_preq(S, L.attn_gate, S.cur, pq ? S.mv_scratch : nullptr, S.b, T); // z [T][HV*DV]
-            mv_preq(S, L.ssm_beta, S.cur, pq ? S.mv_scratch : nullptr, S.d, T);  // [T][HV]
-            mv_preq(S, L.ssm_alpha, S.cur, pq ? S.mv_scratch : nullptr, S.e, T); // [T][HV]
+            if (T <= 8 && L.gdn_qkvg.d) {
+                const fast::mv_out parts[2] = {{S.a, L.attn_qkv.pk.n_out}, {S.b, L.attn_gate.pk.n_out}};
+                fast::matvec_prequantized_parts(L.gdn_qkvg.pk, S.cur, pq ? S.mv_scratch : nullptr, parts, 2, T, S.s);
+            } else {
+                mv_preq(S, L.attn_qkv, S.cur, pq ? S.mv_scratch : nullptr, S.a, T);  // [T][CONV_C]
+                mv_preq(S, L.attn_gate, S.cur, pq ? S.mv_scratch : nullptr, S.b, T); // z [T][HV*DV]
+            }
+            if (T <= 8 && L.gdn_ba.d) {
+                const fast::mv_out parts[2] = {{S.d, L.ssm_beta.pk.n_out}, {S.e, L.ssm_alpha.pk.n_out}};
+                fast::matvec_prequantized_parts(L.gdn_ba.pk, S.cur, pq ? S.mv_scratch : nullptr, parts, 2, T, S.s);
+            } else {
+                mv_preq(S, L.ssm_beta, S.cur, pq ? S.mv_scratch : nullptr, S.d, T);  // [T][HV]
+                mv_preq(S, L.ssm_alpha, S.cur, pq ? S.mv_scratch : nullptr, S.e, T); // [T][HV]
+            }
             static const bool gdn_ref = getenv("P100E_FN_GDN_REF") && atoi(getenv("P100E_FN_GDN_REF")) != 0;
             const bool oq = !gdn_ref && S.gdn_desc_d && !bs_.empty() && bs_.size() <= (size_t) fast::GDN_NSEQ_CAP && bmaxT_ <= 8 && can_preq(L.ssm_out, T);
             gdn_core_batch(S, il, T, oq ? S.mv_scratch : nullptr);
@@ -5096,6 +5204,7 @@ std::vector<std::vector<float>> fn_model::forward_batch(const std::vector<batch_
     for (const batch_in & x : b) {
         const int qi = (int) x.tokens.size();
         bs_.push_back({x.slot, T, qi});
+        sq_[(size_t) x.slot].df2_row0 = T;
         tokens.insert(tokens.end(), x.tokens.begin(), x.tokens.end());
         T += qi;
         mxT = std::max(mxT, qi);
@@ -6828,7 +6937,7 @@ void fn_model::local_reset() {
     seq().n_past = 0; seq().toks.clear();
     seq().rope_delta = 0; seq().mm_seen = false; seq().mm = nullptr;
     seq().spans.clear();
-    if (df2_) df2_->reset();
+    if (df2_) df2_->reset(cur_);
 }
 
 // ---- Clean-room DFlash2 helpers ----
@@ -6836,7 +6945,7 @@ void fn_model::local_reset() {
 void fn_model::df2_init() {
     for (int & s : df2_tap_slot_) s = -1;
     df2_ = std::make_unique<fn_dflash2>();
-    df2_->load(df2_dir_, rk_[0].dev, df2_q4_);
+    df2_->load(df2_dir_, rk_[0].dev, df2_q4_, std::max(1, o_.n_seq));
     if (df2_->hidden_size() != E_) throw std::runtime_error("fn_model: DFlash2 hidden_size mismatch");
     const auto & taps = df2_->tap_layers();
     for (size_t k = 0; k < taps.size() && k < 8; ++k) {
@@ -6903,21 +7012,25 @@ void fn_model::df2_lm_push(int p_base, int N) {
             CK(cudaMemcpyAsync(df2_taps_[k], df2_lm_taps_[k].data() + (size_t) off * E_,
                                (size_t) m * E_ * sizeof(float), cudaMemcpyHostToDevice, S.s));
         }
-        df2_->push_context_planes(df2_taps_, p_base + df2_lm_win0_ + off, m, S.s);
+        df2_->push_context_planes(df2_taps_, p_base + df2_lm_win0_ + off, m, S.s, cur_);
     }
     CK(cudaStreamSynchronize(S.s));
     for (int k = 0; k < nt; ++k) { std::vector<float>().swap(df2_lm_taps_[k]); }
 }
 
 void fn_model::df2_reset() {
-    if (df2_) df2_->reset();
+    if (df2_) df2_->reset(cur_);
 }
 
 void fn_model::df2_commit(int pos0, int n) {
     if (!df2_ || n <= 0) return;
     rank_state & S = rk_[0];
     CK(cudaSetDevice(S.dev));
-    df2_->push_context_planes(df2_taps_, pos0, n, S.s);
+    const float * planes[8] = {};
+    const int nt = df2_->n_taps();
+    const size_t row_off = (size_t) seq().df2_row0 * (size_t) E_;
+    for (int k = 0; k < nt; ++k) planes[k] = df2_taps_[k] + row_off;
+    df2_->push_context_planes(planes, pos0, n, S.s, cur_);
 }
 
 void fn_model::df2_draft(int32_t anchor_tok, int pos0, int32_t out_tok[7], float out_prob[7]) {
@@ -6930,7 +7043,7 @@ void fn_model::df2_draft(int32_t anchor_tok, int pos0, int32_t out_tok[7], float
     dequant_f32(emb->type, S.qstage, df2_emb_d_, E_, S.s);
     const fast::packed_weight & head_pk = (!dh_ids_.empty() && !dh_raw_) ? dh_pk_ : S.output.pk;
     const int32_t * head_vocab = (!dh_ids_.empty() && !dh_raw_) ? dh_ids_.data() : nullptr;
-    df2_->draft(anchor_tok, pos0, df2_emb_d_, head_pk, head_vocab, S.logits, S.mv_scratch, out_tok, out_prob, S.s);
+    df2_->draft(anchor_tok, pos0, df2_emb_d_, head_pk, head_vocab, S.logits, S.mv_scratch, out_tok, out_prob, S.s, cur_);
 }
 
 // ---- sequence slots (docs/FN_MULTICHAT.md piece 2: time-sliced, test only) ----
@@ -7623,7 +7736,7 @@ fn_model::node_plan fn_model::plan_node(int l0, int l1, bool embed, const std::v
             if (r == 0 && has_spec_rollback() && !dh_ids_.empty())   // the draft head's subset rows (P100E_FN_DRAFT_VOCAB)
                 if (const gguf_tensor * t = g_.find("output.weight")) q.head += pg(fn_upload_bytes(t) * dh_ids_.size() / (double) t->ne[1]);
             if (r == 0 && df2_enabled_)
-                q.head += (df2_q4_ ? 168.0 : 296.0) * 1048576.0;
+                q.head += ((df2_q4_ ? 168.0 : 296.0) + 10.5 * std::max(0, o_.n_seq - 1)) * 1048576.0;
         }
         const double other = q.dense + q.kv + q.state + q.head + q.buf + fixed_res;
         q.max_slots = max_own;
